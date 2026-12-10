@@ -1,0 +1,13 @@
+{
+  "projectId": "73592503",
+  "functions": {
+    "admin-pin": {
+      "hasChanged": false,
+      "hash": "95607ec65b2ea917e1cc05882c99f236d285d80f0e026dc96a267a640d5392e2"
+    },
+    "platform-verify": {
+      "hasChanged": false,
+      "hash": "3314c74caed038525ccf4b8101268d1d88df24512452e561bd2091c6c26bd151"
+    }
+  }
+}

@@ -3,7 +3,6 @@ import { KeyRound, PlugZap, Trash2, Plus } from 'lucide-react';
 import { supabase } from '../lib/supabase';
 import type { Platform } from '../lib/types';
 import { formatDateTime, logAudit } from '../lib/helpers';
-
 const STATUS_STYLE: Record<Platform['connection_status'], string> = {
   connected: 'bg-emerald-500/15 text-emerald-400',
   disconnected: 'bg-slate-500/15 text-slate-400',
@@ -21,6 +20,7 @@ const STATUS_LABEL: Record<Platform['connection_status'], string> = {
 export function PlatformsSection() {
   const [platforms, setPlatforms] = useState<Platform[]>([]);
   const [name, setName] = useState('');
+  const [exchange, setExchange] = useState<'binance' | 'manual'>('binance');
   const [environment, setEnvironment] = useState<'testnet' | 'live'>('testnet');
   const [apiKey, setApiKey] = useState('');
   const [apiSecret, setApiSecret] = useState('');
@@ -40,6 +40,7 @@ export function PlatformsSection() {
     setBusy(true);
     const { error } = await supabase.from('platforms').insert({
       name: name.trim(),
+      exchange,
       environment,
       api_key: apiKey.trim() || null,
       api_secret: apiSecret.trim() || null,
@@ -49,7 +50,7 @@ export function PlatformsSection() {
     setBusy(false);
     if (error) return alert('تعذر إضافة المنصة: ' + error.message);
     await logAudit('platforms', `تمت إضافة منصة: ${name.trim()} (${environment === 'live' ? 'حقيقية' : 'تجريبية'})`, 'critical');
-    setName(''); setApiKey(''); setApiSecret(''); setTradePerm(false);
+    setName(''); setApiKey(''); setApiSecret(''); setTradePerm(false); setExchange('binance');
     load();
   };
 
@@ -61,17 +62,24 @@ export function PlatformsSection() {
   };
 
   const testConnection = async (p: Platform) => {
-    await supabase.from('platforms').update({ connection_status: 'testing' }).eq('id', p.id);
-    load();
-    // Simulated connectivity check — replace with an edge function that calls
-    // the exchange API using server-side secrets.
-    await new Promise((r) => setTimeout(r, 1200));
-    const ok = Boolean(p.api_key);
-    await supabase
-      .from('platforms')
-      .update({ connection_status: ok ? 'connected' : 'error', last_checked_at: new Date().toISOString() })
-      .eq('id', p.id);
-    await logAudit('platforms', `اختبار اتصال المنصة ${p.name}: ${ok ? 'ناجح' : 'فاشل (لا يوجد API Key)'}`, ok ? 'info' : 'warning');
+    try {
+      const { data: sessionData } = await supabase.auth.getSession();
+      const token = sessionData?.session?.access_token ?? import.meta.env.VITE_SUPABASE_ANON_KEY;
+      const response = await fetch(`${import.meta.env.VITE_SUPABASE_URL}/functions/v1/platform-verify`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ platform_id: p.id }),
+      });
+      const body = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        alert(body.error ?? `فشل الفحص (${response.status})`);
+      }
+    } catch {
+      alert('تعذر الاتصال بخادم الفحص. أعد المحاولة.');
+    }
     load();
   };
 
@@ -89,6 +97,13 @@ export function PlatformsSection() {
           <div>
             <label className="label">اسم المنصة</label>
             <input className="input" placeholder="مثال: Binance" value={name} onChange={(e) => setName(e.target.value)} />
+          </div>
+          <div>
+            <label className="label">المنصة</label>
+            <select className="input" value={exchange} onChange={(e) => setExchange(e.target.value as 'binance' | 'manual')}>
+              <option value="binance">Binance (فحص حقيقي للمفاتيح)</option>
+              <option value="manual">أخرى (تسجيل يدوي)</option>
+            </select>
           </div>
           <div>
             <label className="label">نوع البيئة</label>
@@ -131,6 +146,9 @@ export function PlatformsSection() {
             <div className="text-xs text-slate-400 space-y-1 mb-4">
               <p>API Key: {p.api_key ? `${p.api_key.slice(0, 4)}••••${p.api_key.slice(-2)}` : 'غير مُدخل'}</p>
               <p>آخر فحص: {p.last_checked_at ? formatDateTime(p.last_checked_at) : 'لم يُفحص بعد'}</p>
+              {p.connection_status === 'error' && p.last_check_error && (
+                <p className="text-red-400">{p.last_check_error}</p>
+              )}
             </div>
             <div className="flex flex-wrap gap-2 text-xs mb-4">
               <button className={`badge cursor-pointer ${p.read_perm ? 'bg-emerald-500/15 text-emerald-400' : 'bg-slate-600/30 text-slate-400'}`} onClick={() => togglePerm(p, 'read_perm')}>

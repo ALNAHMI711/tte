@@ -18,6 +18,8 @@ export interface Platform {
   trade_perm: boolean;
   withdraw_perm: boolean;
   connection_status: 'connected' | 'disconnected' | 'error' | 'testing';
+  exchange: 'binance' | 'manual';
+  last_check_error: string | null;
   last_checked_at: string | null;
   created_at: string;
 }

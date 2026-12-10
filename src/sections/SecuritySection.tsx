@@ -3,7 +3,7 @@ import { Lock, Save } from 'lucide-react';
 import { supabase } from '../lib/supabase';
 import type { SecuritySettings } from '../lib/types';
 import { logAudit } from '../lib/helpers';
-import { SensitiveGate } from '../components/SensitiveGate';
+import { SensitiveGate, ChangeAdminPin } from '../components/SensitiveGate';
 
 function SecurityContent() {
   const [settings, setSettings] = useState<SecuritySettings | null>(null);
@@ -90,6 +90,8 @@ function SecurityContent() {
           {saved && <span className="text-sm text-emerald-400">تم الحفظ بنجاح</span>}
         </div>
       </div>
+
+      <ChangeAdminPin />
 
       <div className="card">
         <h3 className="font-bold mb-3">مبادئ الأمان الثابتة</h3>
