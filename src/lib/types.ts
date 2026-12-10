@@ -46,6 +46,34 @@ export interface Candle {
   opened_at: string;
 }
 
+export interface PriceAlert {
+  id: string;
+  symbol: string;
+  condition: 'above' | 'below';
+  target_price: number;
+  active: boolean;
+  triggered_at: string | null;
+  created_at: string;
+}
+
+export interface MarketDataResponse {
+  symbol: string;
+  timeframe: string;
+  price: number | null;
+  indicators: {
+    sma20?: number | null;
+    sma50?: number | null;
+    rsi14?: number | null;
+    macd?: number | null;
+    macd_signal?: number | null;
+    bollinger?: { upper: number; lower: number; mid: number } | null;
+  } | null;
+  klines: { open: number; high: number; low: number; close: number; volume: number; opened_at: string }[] | null;
+  triggered_alerts?: { symbol: string; condition: string; target: number; price: number }[];
+  source: string;
+  error?: string;
+}
+
 export interface Strategy {
   id: string;
   name: string;
@@ -63,6 +91,7 @@ export interface Strategy {
     max_drawdown_pct?: number;
   } | null;
   approved: boolean;
+  auto_copy: boolean;
   created_at: string;
 }
 

@@ -51,6 +51,8 @@ export function OrdersSection() {
   const [livePlatforms, setLivePlatforms] = useState<Platform[]>([]);
   const [symbol, setSymbol] = useState('');
   const [side, setSide] = useState<'buy' | 'sell'>('buy');
+  const [orderType, setOrderType] = useState<'market' | 'limit'>('market');
+  const [limitPrice, setLimitPrice] = useState('');
   const [quantity, setQuantity] = useState('100');
   const [busy, setBusy] = useState(false);
 
@@ -109,9 +111,9 @@ export function OrdersSection() {
         await supabase.from('orders').insert({ symbol, side, quantity: qty, status: 'rejected', mode: 'paper' });
         return alert('مرفوض: الرصيد غير كافٍ.');
       }
-      const price = qty * (0.98 + Math.random() * 0.04);
+      const price = orderType === 'limit' && limitPrice ? Number(limitPrice) : qty * (0.98 + Math.random() * 0.04);
       const { error } = await supabase.from('orders').insert({
-        symbol, side, quantity: qty, price, status: 'filled', mode: 'paper',
+        symbol, side, quantity: qty, price, status: orderType === 'limit' ? 'pending' : 'filled', order_type: orderType, mode: 'paper',
       });
       if (error) throw new Error(error.message);
       if (acc) {
@@ -216,10 +218,23 @@ export function OrdersSection() {
               </select>
             </div>
             <div>
+              <label className="label">النوع</label>
+              <select className="input" value={orderType} onChange={(e) => setOrderType(e.target.value as 'market' | 'limit')}>
+                <option value="market">سوق (فوري)</option>
+                <option value="limit">محدد (عند السعر)</option>
+              </select>
+            </div>
+            <div>
               <label className="label">الحجم ($)</label>
               <input className="input" type="number" step="0.01" value={quantity} onChange={(e) => setQuantity(e.target.value)} />
             </div>
-            <button className="btn-primary" onClick={placePaperOrder} disabled={busy || blocked || !symbol}>
+            {orderType === 'limit' && (
+              <div>
+                <label className="label">السعر المستهدف</label>
+                <input className="input" type="number" step="0.01" placeholder="مثال: 95000" value={limitPrice} onChange={(e) => setLimitPrice(e.target.value)} />
+              </div>
+            )}
+            <button className="btn-primary" onClick={placePaperOrder} disabled={busy || blocked || !symbol || (orderType === 'limit' && !limitPrice)}>
               <ClipboardList size={16} />
               إرسال الأمر
             </button>

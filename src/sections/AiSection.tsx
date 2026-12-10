@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { BrainCircuit, ShieldCheck, ShieldX, RefreshCw } from 'lucide-react';
 import { supabase } from '../lib/supabase';
-import type { AiSignal, Strategy } from '../lib/types';
+import type { AiSignal, PaperAccount, Strategy } from '../lib/types';
 import { formatDateTime, formatNumber, logAudit } from '../lib/helpers';
 
 const DIRECTION_LABEL: Record<AiSignal['direction'], string> = {
@@ -76,6 +76,35 @@ export function AiSection() {
         .update({ risk_engine_decision: decision, risk_engine_reason: reason })
         .eq('id', (created as AiSignal).id);
       await logAudit('ai', `إشارة ذكاء اصطناعي جديدة على ${symbol} — قرار محرك المخاطر: ${DECISION_LABEL[decision]}`, decision === 'rejected' ? 'info' : 'warning');
+
+      // Auto-copy: if the linked strategy has auto-copy enabled, place a paper
+      // order sized from its stop-loss config (default 100$) — paper only.
+      if (decision === 'approved' && direction !== 'neutral' && strategy?.auto_copy) {
+        const size = Math.min(Number(strategy.take_profit_pct ?? 100) * 25 || 100, 500);
+        const { data: acc } = await supabase.from('paper_accounts').select('*').eq('id', 1).maybeSingle();
+        const acct = acc as PaperAccount | null;
+        const price = size * (0.98 + Math.random() * 0.04);
+        await supabase.from('paper_positions').insert({
+          symbol,
+          side: direction,
+          quantity: size,
+          entry_price: size,
+          current_price: price,
+          pnl: 0,
+        });
+        if (acct) {
+          await supabase
+            .from('paper_accounts')
+            .update({ balance: acct.balance - size, updated_at: new Date().toISOString() })
+            .eq('id', 1);
+        }
+        await supabase.from('audit_logs').insert({
+          category: 'ai',
+          action: `نسخ تلقائي: أمر تجريبي ${direction === 'long' ? 'شراء' : 'بيع'} ${size}$ على ${symbol} بناءً على إشارة معتمدة`,
+          severity: 'info',
+        });
+      }
+
       load();
     } finally {
       setBusy(false);

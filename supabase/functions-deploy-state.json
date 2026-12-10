@@ -5,13 +5,17 @@
       "hasChanged": false,
       "hash": "95607ec65b2ea917e1cc05882c99f236d285d80f0e026dc96a267a640d5392e2"
     },
+    "place-order": {
+      "hasChanged": false,
+      "hash": "f908158d0653507694db1498b2bc9877bb2beafc1bace2c09c83550e4d679f21"
+    },
     "platform-verify": {
       "hasChanged": false,
       "hash": "3314c74caed038525ccf4b8101268d1d88df24512452e561bd2091c6c26bd151"
     },
-    "place-order": {
+    "market-data": {
       "hasChanged": false,
-      "hash": "f908158d0653507694db1498b2bc9877bb2beafc1bace2c09c83550e4d679f21"
+      "hash": "b2cf982d1309bb8b63f72b3845e34cc35f0b2a1a401a56bba0667d90d786545d"
     }
   }
 }

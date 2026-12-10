@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { FlaskConical, Plus, CheckCircle2 } from 'lucide-react';
+import { FlaskConical, Plus, CheckCircle2, Copy } from 'lucide-react';
 import { supabase } from '../lib/supabase';
 import type { Strategy } from '../lib/types';
 import { formatNumber, logAudit, raiseAlert } from '../lib/helpers';
@@ -102,6 +102,19 @@ export function StrategiesSection() {
     load();
   };
 
+  const toggleAutoCopy = async (s: Strategy) => {
+    const turningOn = !s.auto_copy;
+    if (turningOn && !s.approved) {
+      return alert('النسخ التلقائي يتطلب استراتيجية معتمدة إداريًا (مُوافق عليها ونجتازت اختباراتها).');
+    }
+    if (turningOn && s.status !== 'paper' && s.status !== 'production') {
+      return alert('النسخ التلقائي متاح فقط للاستراتيجيات في مرحلة Paper Trading أو الإنتاج.');
+    }
+    await supabase.from('strategies').update({ auto_copy: turningOn }).eq('id', s.id);
+    await logAudit('strategies', `${turningOn ? 'تفعيل' : 'تعطيل'} النسخ التلقائي للاستراتيجية ${s.name}`, turningOn ? 'critical' : 'warning');
+    load();
+  };
+
   return (
     <div className="space-y-6">
       <div className="card">
@@ -145,6 +158,7 @@ export function StrategiesSection() {
                 <div className="flex gap-2 mt-2">
                   <span className={`badge ${STATUS_STYLE[s.status]}`}>{STATUS_LABEL[s.status]}</span>
                   {s.approved && <span className="badge bg-emerald-500/15 text-emerald-400"><CheckCircle2 size={12} /> معتمدة إداريًا</span>}
+                  {s.auto_copy && <span className="badge bg-sky-500/15 text-sky-400"><Copy size={12} /> نسخ تلقائي</span>}
                 </div>
               </div>
               <div className="flex flex-wrap gap-2">
@@ -158,6 +172,15 @@ export function StrategiesSection() {
                 )}
                 {!s.approved && s.status === 'paper' && (
                   <button className="btn-ghost text-xs" onClick={() => approve(s)}>منح الموافقة</button>
+                )}
+                {(s.status === 'paper' || s.status === 'production') && s.approved && (
+                  <button
+                    className={`text-xs ${s.auto_copy ? 'btn-primary' : 'btn-ghost'}`}
+                    onClick={() => toggleAutoCopy(s)}
+                  >
+                    <Copy size={14} />
+                    {s.auto_copy ? 'النسخ التلقائي مُفعّل' : 'تفعيل النسخ التلقائي'}
+                  </button>
                 )}
               </div>
             </div>
