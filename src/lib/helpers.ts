@@ -24,24 +24,27 @@ export function useSystemState() {
 
   useEffect(() => {
     let cancelled = false;
+    // Unique key per mount: re-mounting with the same key would return the
+    // already-subscribed channel and throw "callbacks after subscribe()".
+    const channelKey = `system-state-changes-${Math.random().toString(36).slice(2)}`;
+
+    supabase
+      .from('system_state')
+      .select('*')
+      .eq('id', 1)
+      .maybeSingle()
+      .then(({ data }) => {
+        if (!cancelled && data) setState(data as SystemState);
+      });
 
     const channel = supabase
-      .channel('system-state-changes')
+      .channel(channelKey)
       .on(
         'postgres_changes',
         { event: 'UPDATE', schema: 'public', table: 'system_state' },
         (payload) => setState(payload.new as SystemState)
       )
-      .subscribe(async () => {
-        // Initial fetch only after the subscription is live — avoids the
-        // "callbacks after subscribe()" error and races between both paths.
-        const { data } = await supabase
-          .from('system_state')
-          .select('*')
-          .eq('id', 1)
-          .maybeSingle();
-        if (!cancelled && data) setState(data as SystemState);
-      });
+      .subscribe();
 
     return () => {
       cancelled = true;
