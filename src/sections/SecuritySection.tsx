@@ -1,0 +1,113 @@
+import { useEffect, useState } from 'react';
+import { Lock, Save } from 'lucide-react';
+import { supabase } from '../lib/supabase';
+import type { SecuritySettings } from '../lib/types';
+import { logAudit } from '../lib/helpers';
+import { SensitiveGate } from '../components/SensitiveGate';
+
+function SecurityContent() {
+  const [settings, setSettings] = useState<SecuritySettings | null>(null);
+  const [ipInput, setIpInput] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [saved, setSaved] = useState(false);
+
+  useEffect(() => {
+    supabase.from('security_settings').select('*').eq('id', 1).maybeSingle().then(({ data }) => {
+      if (data) {
+        setSettings(data as SecuritySettings);
+        setIpInput((data as SecuritySettings).ip_allowlist.join(', '));
+      }
+    });
+  }, []);
+
+  const save = async () => {
+    if (!settings) return;
+    setBusy(true);
+    const ips = ipInput.split(',').map((s) => s.trim()).filter(Boolean);
+    const { error } = await supabase
+      .from('security_settings')
+      .update({
+        session_timeout_minutes: settings.session_timeout_minutes,
+        require_admin_pin: settings.require_admin_pin,
+        two_fa_enabled: settings.two_fa_enabled,
+        ip_allowlist: ips,
+        updated_at: new Date().toISOString(),
+      })
+      .eq('id', 1);
+    setBusy(false);
+    if (error) return alert('تعذر الحفظ: ' + error.message);
+    await logAudit('security', 'تم تحديث إعدادات الأمان', 'critical');
+    setSaved(true);
+    setTimeout(() => setSaved(false), 2000);
+  };
+
+  if (!settings) return <div className="text-slate-400">جارٍ التحميل…</div>;
+
+  return (
+    <div className="space-y-6">
+      <div className="card">
+        <h3 className="font-bold mb-4 flex items-center gap-2"><Lock size={18} className="text-emerald-400" /> إعدادات الأمان والصلاحيات</h3>
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div>
+            <label className="label">مدة انتهاء الجلسة (دقائق)</label>
+            <input
+              className="input"
+              type="number"
+              value={settings.session_timeout_minutes}
+              onChange={(e) => setSettings({ ...settings, session_timeout_minutes: Number(e.target.value) })}
+            />
+          </div>
+          <div>
+            <label className="label">قائمة IP المسموحة (مفصولة بفواصل — فارغة = الجميع)</label>
+            <input className="input" placeholder="203.0.113.5, 198.51.100.7" value={ipInput} onChange={(e) => setIpInput(e.target.value)} />
+          </div>
+        </div>
+        <div className="space-y-3 mt-5">
+          <label className="flex items-center gap-2 text-sm cursor-pointer">
+            <input
+              type="checkbox"
+              checked={settings.require_admin_pin}
+              onChange={(e) => setSettings({ ...settings, require_admin_pin: e.target.checked })}
+              className="accent-emerald-500"
+            />
+            طلب رمز تحقق إضافي للأقسام الحساسة
+          </label>
+          <label className="flex items-center gap-2 text-sm cursor-pointer">
+            <input
+              type="checkbox"
+              checked={settings.two_fa_enabled}
+              onChange={(e) => setSettings({ ...settings, two_fa_enabled: e.target.checked })}
+              className="accent-emerald-500"
+            />
+            تفعيل التحقق بخطوتين للدخول الرئيسي
+          </label>
+        </div>
+        <div className="flex items-center gap-3 mt-5">
+          <button className="btn-primary" onClick={save} disabled={busy}>
+            <Save size={16} />
+            حفظ الإعدادات
+          </button>
+          {saved && <span className="text-sm text-emerald-400">تم الحفظ بنجاح</span>}
+        </div>
+      </div>
+
+      <div className="card">
+        <h3 className="font-bold mb-3">مبادئ الأمان الثابتة</h3>
+        <ul className="text-sm text-slate-300 space-y-2">
+          <li>• الأسرار لا تُخزن في Git ولا تُعرض في الواجهة أو السجلات.</li>
+          <li>• صلاحية السحب معطّلة دائمًا على مستوى كل منصة.</li>
+          <li>• كل عملية حساسة تُسجَّل في سجل التدقيق غير القابل للتعديل.</li>
+          <li>• الذكاء الاصطناعي لا يستطيع تجاوز محرك المخاطر تحت أي ظرف.</li>
+        </ul>
+      </div>
+    </div>
+  );
+}
+
+export function SecuritySection() {
+  return (
+    <SensitiveGate sectionName="إعدادات الأمان">
+      <SecurityContent />
+    </SensitiveGate>
+  );
+}

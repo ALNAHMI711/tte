@@ -1,0 +1,170 @@
+export type SystemMode = 'paper' | 'ready' | 'live' | 'emergency';
+
+export interface SystemState {
+  id: number;
+  mode: SystemMode;
+  kill_switch: boolean;
+  live_trading_enabled: boolean;
+  updated_at: string;
+}
+
+export interface Platform {
+  id: string;
+  name: string;
+  api_key: string | null;
+  api_secret: string | null;
+  environment: 'testnet' | 'live';
+  read_perm: boolean;
+  trade_perm: boolean;
+  withdraw_perm: boolean;
+  connection_status: 'connected' | 'disconnected' | 'error' | 'testing';
+  last_checked_at: string | null;
+  created_at: string;
+}
+
+export interface Market {
+  id: string;
+  symbol: string;
+  timeframe: string;
+  spread: number | null;
+  liquidity: number | null;
+  enabled: boolean;
+  created_at: string;
+}
+
+export interface Candle {
+  id: string;
+  symbol: string;
+  timeframe: string;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number;
+  opened_at: string;
+}
+
+export interface Strategy {
+  id: string;
+  name: string;
+  version: string;
+  status: 'draft' | 'backtesting' | 'paper' | 'production' | 'retired';
+  entry_rules: string | null;
+  exit_rules: string | null;
+  stop_loss_pct: number | null;
+  take_profit_pct: number | null;
+  trailing_stop_pct: number | null;
+  backtest_results: {
+    total_trades?: number;
+    win_rate?: number;
+    profit_factor?: number;
+    max_drawdown_pct?: number;
+  } | null;
+  approved: boolean;
+  created_at: string;
+}
+
+export interface AiSignal {
+  id: string;
+  strategy_id: string | null;
+  symbol: string;
+  direction: 'long' | 'short' | 'neutral';
+  confidence: number;
+  reasons: string | null;
+  proposed_action: string | null;
+  risk_engine_decision: 'pending' | 'approved' | 'rejected' | 'modified';
+  risk_engine_reason: string | null;
+  created_at: string;
+}
+
+export interface RiskLimits {
+  id: number;
+  max_order_size: number;
+  max_exposure: number;
+  max_daily_loss_pct: number;
+  max_slippage_pct: number;
+  max_orders_per_hour: number;
+  circuit_breaker_enabled: boolean;
+  circuit_breaker_threshold_pct: number;
+  updated_at: string;
+}
+
+export interface Order {
+  id: string;
+  platform_id: string | null;
+  symbol: string;
+  side: 'buy' | 'sell';
+  order_type: 'market' | 'limit' | 'stop';
+  quantity: number;
+  price: number | null;
+  status: 'pending' | 'filled' | 'cancelled' | 'rejected';
+  mode: 'paper' | 'live';
+  created_at: string;
+}
+
+export interface PaperAccount {
+  id: number;
+  starting_balance: number;
+  balance: number;
+  equity: number;
+  updated_at: string;
+}
+
+export interface PaperPosition {
+  id: string;
+  symbol: string;
+  side: 'long' | 'short';
+  quantity: number;
+  entry_price: number;
+  current_price: number | null;
+  pnl: number;
+  status: 'open' | 'closed';
+  opened_at: string;
+  closed_at: string | null;
+}
+
+export interface AuditLog {
+  id: string;
+  category: string;
+  action: string;
+  details: Record<string, unknown> | null;
+  severity: 'info' | 'warning' | 'critical';
+  created_at: string;
+}
+
+export interface Alert {
+  id: string;
+  title: string;
+  message: string;
+  severity: 'info' | 'warning' | 'critical';
+  read: boolean;
+  created_at: string;
+}
+
+export interface SecuritySettings {
+  id: number;
+  session_timeout_minutes: number;
+  require_admin_pin: boolean;
+  two_fa_enabled: boolean;
+  ip_allowlist: string[];
+  updated_at: string;
+}
+
+export interface GithubUpdate {
+  id: string;
+  title: string;
+  source_url: string | null;
+  stage:
+    | 'verify'
+    | 'secrets_scan'
+    | 'static_analysis'
+    | 'deps_check'
+    | 'tests'
+    | 'backtest'
+    | 'paper'
+    | 'approval'
+    | 'deployed';
+  status: 'pending' | 'passed' | 'failed' | 'approved' | 'deployed';
+  notes: string | null;
+  created_at: string;
+}
