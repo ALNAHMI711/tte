@@ -8,6 +8,10 @@
     "platform-verify": {
       "hasChanged": false,
       "hash": "3314c74caed038525ccf4b8101268d1d88df24512452e561bd2091c6c26bd151"
+    },
+    "place-order": {
+      "hasChanged": false,
+      "hash": "f908158d0653507694db1498b2bc9877bb2beafc1bace2c09c83550e4d679f21"
     }
   }
 }

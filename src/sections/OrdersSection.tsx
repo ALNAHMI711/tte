@@ -1,8 +1,9 @@
 import { useEffect, useState } from 'react';
-import { ClipboardList, Plus, Ban } from 'lucide-react';
+import { ClipboardList, Plus, Ban, Rocket } from 'lucide-react';
 import { supabase } from '../lib/supabase';
-import type { Market, Order, PaperAccount } from '../lib/types';
+import type { Market, Order, PaperAccount, Platform } from '../lib/types';
 import { formatDateTime, formatNumber, logAudit, raiseAlert, useSystemState } from '../lib/helpers';
+import { callAdminPin } from '../components/SensitiveGate';
 
 const STATUS_LABEL: Record<Order['status'], string> = {
   pending: 'معلّق',
@@ -18,14 +19,47 @@ const STATUS_STYLE: Record<Order['status'], string> = {
   rejected: 'bg-red-500/15 text-red-400',
 };
 
+async function placeLiveOrder(payload: {
+  platform_id: string;
+  symbol: string;
+  side: 'buy' | 'sell';
+  quantity: number;
+  order_type: 'market' | 'limit';
+  admin_pin: string;
+}): Promise<{ ok: boolean; message?: string; exchangeOrderId?: string; price?: number; error?: string }> {
+  const { data: sessionData } = await supabase.auth.getSession();
+  const token = sessionData?.session?.access_token ?? import.meta.env.VITE_SUPABASE_ANON_KEY;
+  const response = await fetch(`${import.meta.env.VITE_SUPABASE_URL}/functions/v1/place-order`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(payload),
+  });
+  const body = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    return { ok: false, error: body.error ?? `فشل الإرسال (${response.status})` };
+  }
+  return body;
+}
+
 export function OrdersSection() {
   const state = useSystemState();
   const [orders, setOrders] = useState<Order[]>([]);
   const [markets, setMarkets] = useState<Market[]>([]);
+  const [livePlatforms, setLivePlatforms] = useState<Platform[]>([]);
   const [symbol, setSymbol] = useState('');
   const [side, setSide] = useState<'buy' | 'sell'>('buy');
-  const [quantity, setQuantity] = useState('0.01');
+  const [quantity, setQuantity] = useState('100');
   const [busy, setBusy] = useState(false);
+
+  // Live form state
+  const [mode, setMode] = useState<'paper' | 'live'>('paper');
+  const [platformId, setPlatformId] = useState('');
+  const [adminPin, setAdminPin] = useState('');
+  const [liveMessage, setLiveMessage] = useState('');
+  const [liveError, setLiveError] = useState('');
 
   const load = () => {
     supabase.from('orders').select('*').order('created_at', { ascending: false }).limit(50).then(({ data }) => {
@@ -37,6 +71,18 @@ export function OrdersSection() {
         setSymbol((prev) => prev || (data as Market[])[0]?.symbol || '');
       }
     });
+    supabase
+      .from('platforms')
+      .select('*')
+      .eq('environment', 'live')
+      .eq('connection_status', 'connected')
+      .eq('trade_perm', true)
+      .then(({ data }) => {
+        if (data) {
+          setLivePlatforms(data as Platform[]);
+          setPlatformId((prev) => prev || (data as Platform[])[0]?.id || '');
+        }
+      });
   };
 
   useEffect(load, []);
@@ -44,14 +90,10 @@ export function OrdersSection() {
   const blocked =
     state?.kill_switch ||
     state?.mode === 'emergency' ||
-    (state?.mode === 'live' && !state?.live_trading_enabled);
+    (mode === 'live' && !(state?.mode === 'live' && state?.live_trading_enabled));
 
-  const placeOrder = async () => {
+  const placePaperOrder = async () => {
     if (!symbol || !quantity) return;
-    if (blocked) {
-      await raiseAlert('أمر مرفوض', 'محاولة إرسال أمر أثناء تفعيل مفتاح الإيقاف أو حالة الطوارئ.', 'critical');
-      return alert('مرفوض: مفتاح الإيقاف مُفعّل أو النظام في حالة طوارئ.');
-    }
     setBusy(true);
     try {
       const qty = Number(quantity);
@@ -86,6 +128,41 @@ export function OrdersSection() {
     }
   };
 
+  const placeLiveOrderSafe = async () => {
+    setLiveError(''); setLiveMessage('');
+    if (!platformId || !symbol) {
+      setLiveError('اختر المنصة والرمز أولًا.');
+      return;
+    }
+    setBusy(true);
+    try {
+      const gate = await callAdminPin({ action: 'verify', pin: adminPin });
+      if (!gate.ok) {
+        setLiveError(gate.error ?? 'رمز التحقق غير صحيح.');
+        return;
+      }
+      const result = await placeLiveOrder({
+        platform_id: platformId,
+        symbol,
+        side,
+        quantity: Number(quantity),
+        order_type: 'market',
+        admin_pin: adminPin,
+      });
+      if (!result.ok) {
+        setLiveError(result.error ?? 'فشل إرسال الأمر.');
+        return;
+      }
+      setLiveMessage(`تم التنفيذ على المنصة — السعر التقريبي ${formatNumber(result.price)} $`);
+      setAdminPin('');
+      load();
+    } catch {
+      setLiveError('تعذر الاتصال بالخادم. أعد المحاولة.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const cancel = async (o: Order) => {
     if (o.status !== 'pending') return;
     await supabase.from('orders').update({ status: 'cancelled' }).eq('id', o.id);
@@ -93,44 +170,128 @@ export function OrdersSection() {
     load();
   };
 
+  const liveBlocked = state?.kill_switch || state?.mode === 'emergency' || !(state?.mode === 'live' && state?.live_trading_enabled);
+
   return (
     <div className="space-y-6">
+      <div className="flex gap-2">
+        <button className={mode === 'paper' ? 'btn-primary' : 'btn-ghost'} onClick={() => { setMode('paper'); setLiveError(''); setLiveMessage(''); }}>
+          <ClipboardList size={16} />
+          Paper Trading
+        </button>
+        <button className={mode === 'live' ? 'btn-danger' : 'btn-ghost'} onClick={() => { setMode('live'); setLiveError(''); setLiveMessage(''); }}>
+          <Rocket size={16} />
+          تداول حقيقي
+        </button>
+      </div>
+
       {blocked && (
         <div className="card border-red-600/40 bg-red-500/10 flex items-center gap-3">
           <Ban className="text-red-400" size={20} />
-          <p className="text-sm text-red-300">إرسال الأوامر متوقف حاليًا (مفتاح إيقاف أو حالة طوارئ).</p>
+          <p className="text-sm text-red-300">
+            {mode === 'live'
+              ? 'الأوامر الحقيقية متوقفة: يجب تفعيل Live Trading من قسمه أولًا، أو مفتاح الإيقاف يعمل.'
+              : 'إرسال الأوامر متوقف حاليًا (مفتاح إيقاف أو حالة طوارئ).'}
+          </p>
         </div>
       )}
 
-      <div className="card">
-        <h3 className="font-bold mb-4 flex items-center gap-2"><Plus size={18} /> أمر جديد (Paper)</h3>
-        <div className="grid grid-cols-1 md:grid-cols-4 gap-4 items-end">
-          <div>
-            <label className="label">الرمز</label>
-            <select className="input" value={symbol} onChange={(e) => setSymbol(e.target.value)}>
-              {(markets.length ? markets.map((m) => m.symbol) : ['BTCUSDT']).map((s) => (
-                <option key={s} value={s}>{s}</option>
-              ))}
-            </select>
+      {mode === 'paper' ? (
+        <div className="card">
+          <h3 className="font-bold mb-4 flex items-center gap-2"><Plus size={18} /> أمر جديد (تجريبي)</h3>
+          <div className="grid grid-cols-1 md:grid-cols-4 gap-4 items-end">
+            <div>
+              <label className="label">الرمز</label>
+              <select className="input" value={symbol} onChange={(e) => setSymbol(e.target.value)}>
+                {(markets.length ? markets.map((m) => m.symbol) : ['BTCUSDT']).map((s) => (
+                  <option key={s} value={s}>{s}</option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="label">الجانب</label>
+              <select className="input" value={side} onChange={(e) => setSide(e.target.value as 'buy' | 'sell')}>
+                <option value="buy">شراء</option>
+                <option value="sell">بيع</option>
+              </select>
+            </div>
+            <div>
+              <label className="label">الحجم ($)</label>
+              <input className="input" type="number" step="0.01" value={quantity} onChange={(e) => setQuantity(e.target.value)} />
+            </div>
+            <button className="btn-primary" onClick={placePaperOrder} disabled={busy || blocked || !symbol}>
+              <ClipboardList size={16} />
+              إرسال الأمر
+            </button>
           </div>
-          <div>
-            <label className="label">الجانب</label>
-            <select className="input" value={side} onChange={(e) => setSide(e.target.value as 'buy' | 'sell')}>
-              <option value="buy">شراء</option>
-              <option value="sell">بيع</option>
-            </select>
-          </div>
-          <div>
-            <label className="label">الحجم ($)</label>
-            <input className="input" type="number" step="0.01" value={quantity} onChange={(e) => setQuantity(e.target.value)} />
-          </div>
-          <button className="btn-primary" onClick={placeOrder} disabled={busy || blocked || !symbol}>
-            <ClipboardList size={16} />
-            إرسال الأمر
-          </button>
+          <p className="text-xs text-slate-500 mt-3">كل أمر يمر عبر محرك المخاطر قبل التنفيذ: الحجم، التعرض، والرصيد.</p>
         </div>
-        <p className="text-xs text-slate-500 mt-3">كل أمر يمر عبر محرك المخاطر قبل التنفيذ: الحجم، التعرض، والرصيد.</p>
-      </div>
+      ) : (
+        <div className="card border-red-600/40">
+          <h3 className="font-bold mb-4 flex items-center gap-2 text-red-400"><Rocket size={18} /> أمر حقيقي — أموال فعلية</h3>
+          {liveBlocked ? (
+            <p className="text-sm text-red-300">
+              التداول الحقيقي غير مُفعّل. اذهب إلى قسم «Live Trading» وفعّله بعد استكمال الشروط.
+            </p>
+          ) : livePlatforms.length === 0 ? (
+            <p className="text-sm text-amber-300">
+              لا توجد منصة حقيقية متصلة بصلاحية تداول. أضف منصة Binance حقيقية واضغط «اختبار الاتصال» حتى تنجح.
+            </p>
+          ) : (
+            <>
+              <div className="grid grid-cols-1 md:grid-cols-4 gap-4 items-end">
+                <div>
+                  <label className="label">المنصة</label>
+                  <select className="input" value={platformId} onChange={(e) => setPlatformId(e.target.value)}>
+                    {livePlatforms.map((p) => (
+                      <option key={p.id} value={p.id}>{p.name}</option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="label">الرمز</label>
+                  <select className="input" value={symbol} onChange={(e) => setSymbol(e.target.value)}>
+                    {(markets.length ? markets.map((m) => m.symbol) : ['BTCUSDT']).map((s) => (
+                      <option key={s} value={s}>{s}</option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="label">الجانب</label>
+                  <select className="input" value={side} onChange={(e) => setSide(e.target.value as 'buy' | 'sell')}>
+                    <option value="buy">شراء</option>
+                    <option value="sell">بيع</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="label">الحجم (بالدولار)</label>
+                  <input className="input" type="number" step="1" value={quantity} onChange={(e) => setQuantity(e.target.value)} />
+                </div>
+              </div>
+              <div className="mt-4 max-w-xs">
+                <label className="label">رمز التحقق الإداري</label>
+                <input
+                  className="input text-center tracking-[0.4em] font-bold"
+                  type="password"
+                  inputMode="numeric"
+                  placeholder="••••"
+                  value={adminPin}
+                  onChange={(e) => setAdminPin(e.target.value)}
+                />
+              </div>
+              {liveError && <p className="text-sm text-red-400 mt-3">{liveError}</p>}
+              {liveMessage && <p className="text-sm text-emerald-400 mt-3">{liveMessage}</p>}
+              <button className="btn-danger mt-4" onClick={placeLiveOrderSafe} disabled={busy || !adminPin || !symbol}>
+                <Rocket size={16} />
+                إرسال أمر حقيقي الآن
+              </button>
+              <p className="text-xs text-slate-500 mt-3">
+                الأمر يُنفَّذ كسوق (Market) على Binance. يمر عبر محرك المخاطر: الحجم، التعرض، وعدد الأوامر في الساعة — وكل محاولة تُسجَّل.
+              </p>
+            </>
+          )}
+        </div>
+      )}
 
       <div className="card overflow-x-auto">
         <h3 className="font-bold mb-4">سجل الأوامر</h3>

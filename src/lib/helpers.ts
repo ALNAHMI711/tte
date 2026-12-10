@@ -23,14 +23,7 @@ export function useSystemState() {
   const [state, setState] = useState<SystemState | null>(null);
 
   useEffect(() => {
-    supabase
-      .from('system_state')
-      .select('*')
-      .eq('id', 1)
-      .maybeSingle()
-      .then(({ data }) => {
-        if (data) setState(data as SystemState);
-      });
+    let cancelled = false;
 
     const channel = supabase
       .channel('system-state-changes')
@@ -39,9 +32,19 @@ export function useSystemState() {
         { event: 'UPDATE', schema: 'public', table: 'system_state' },
         (payload) => setState(payload.new as SystemState)
       )
-      .subscribe();
+      .subscribe(async () => {
+        // Initial fetch only after the subscription is live — avoids the
+        // "callbacks after subscribe()" error and races between both paths.
+        const { data } = await supabase
+          .from('system_state')
+          .select('*')
+          .eq('id', 1)
+          .maybeSingle();
+        if (!cancelled && data) setState(data as SystemState);
+      });
 
     return () => {
+      cancelled = true;
       supabase.removeChannel(channel);
     };
   }, []);

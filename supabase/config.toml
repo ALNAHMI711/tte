@@ -5,3 +5,6 @@ verify_jwt = true
 
 [functions.platform-verify]
 verify_jwt = true
+
+[functions.place-order]
+verify_jwt = true
