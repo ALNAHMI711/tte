@@ -56,6 +56,19 @@ export interface PriceAlert {
   created_at: string;
 }
 
+export interface OrderBookLevel {
+  price: number;
+  quantity: number;
+}
+
+export interface OrderBook {
+  bids: OrderBookLevel[];
+  asks: OrderBookLevel[];
+  best_bid: number | null;
+  best_ask: number | null;
+  spread_pct: number | null;
+}
+
 export interface MarketDataResponse {
   symbol: string;
   timeframe: string;
@@ -68,8 +81,10 @@ export interface MarketDataResponse {
     macd_signal?: number | null;
     bollinger?: { upper: number; lower: number; mid: number } | null;
   } | null;
+  order_book?: OrderBook | null;
   klines: { open: number; high: number; low: number; close: number; volume: number; opened_at: string }[] | null;
   triggered_alerts?: { symbol: string; condition: string; target: number; price: number }[];
+  circuit_breaker_triggered?: boolean;
   source: string;
   error?: string;
 }

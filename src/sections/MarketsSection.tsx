@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Plus, RefreshCw, TrendingUp, TrendingDown, Bell, BellOff } from 'lucide-react';
 import { supabase } from '../lib/supabase';
-import type { Market, MarketDataResponse, PriceAlert } from '../lib/types';
+import type { Market, MarketDataResponse, OrderBookLevel, PriceAlert } from '../lib/types';
 import { formatNumber, logAudit } from '../lib/helpers';
 
 const TIMEFRAMES = ['5m', '15m', '1h', '4h', '1d'];
@@ -130,6 +130,25 @@ export function MarketsSection() {
   const minLow = Math.min(...candles.map((c) => c.low), Infinity);
   const range = maxHigh - minLow || 1;
   const ind = live?.indicators;
+  const book = live?.order_book;
+
+  const renderBookSide = (levels: OrderBookLevel[], isBid: boolean) => {
+    const maxQty = Math.max(...levels.map((l) => l.quantity), 0.000001);
+    return (
+      <div className="space-y-1">
+        {levels.slice(0, 5).map((l, i) => (
+          <div key={`${l.price}-${i}`} className="relative rounded px-2 py-0.5 flex justify-between text-[11px] overflow-hidden">
+            <div
+              className={`absolute inset-y-0 ${isBid ? 'right-0 bg-emerald-500/10' : 'right-0 bg-red-500/10'}`}
+              style={{ width: `${(l.quantity / maxQty) * 100}%` }}
+            />
+            <span className={`relative font-bold ${isBid ? 'text-emerald-400' : 'text-red-400'}`}>{formatNumber(l.price, l.price < 10 ? 4 : 2)}</span>
+            <span className="relative text-slate-400">{formatNumber(l.quantity, 4)}</span>
+          </div>
+        ))}
+      </div>
+    );
+  };
 
   return (
     <div className="space-y-6">
@@ -288,6 +307,40 @@ export function MarketsSection() {
                     <p className="font-bold">{formatNumber(ind?.bollinger?.upper ?? null, 2)} / {formatNumber(ind?.bollinger?.lower ?? null, 2)}</p>
                   </div>
                 </div>
+              </div>
+
+              <div className="mt-5 pt-4 border-t border-dark-700">
+                <h4 className="label">دفتر الأوامر والسبريد (بيانات حقيقية من Binance)</h4>
+                {book && book.best_bid != null && book.best_ask != null ? (
+                  <>
+                    <div className="grid grid-cols-3 gap-3 text-center text-xs mb-3">
+                      <div className="bg-dark-800 rounded-xl p-3">
+                        <p className="text-slate-500 mb-1">أفضل عرض (شراء)</p>
+                        <p className="font-bold text-emerald-400">{formatNumber(book.best_bid, book.best_bid < 10 ? 4 : 2)}</p>
+                      </div>
+                      <div className="bg-dark-800 rounded-xl p-3">
+                        <p className="text-slate-500 mb-1">السبريد</p>
+                        <p className="font-bold">{book.spread_pct != null ? `${formatNumber(book.spread_pct, 3)} %` : '—'}</p>
+                      </div>
+                      <div className="bg-dark-800 rounded-xl p-3">
+                        <p className="text-slate-500 mb-1">أفضل طلب (بيع)</p>
+                        <p className="font-bold text-red-400">{formatNumber(book.best_ask, book.best_ask < 10 ? 4 : 2)}</p>
+                      </div>
+                    </div>
+                    <div className="grid grid-cols-2 gap-4 text-xs">
+                      <div>
+                        <p className="text-slate-500 mb-1.5">أوامر الشراء (Bids)</p>
+                        {renderBookSide(book.bids, true)}
+                      </div>
+                      <div>
+                        <p className="text-slate-500 mb-1.5">أوامر البيع (Asks)</p>
+                        {renderBookSide(book.asks, false)}
+                      </div>
+                    </div>
+                  </>
+                ) : (
+                  <p className="text-xs text-slate-500">تعذر جلب دفتر الأوامر حاليًا.</p>
+                )}
               </div>
 
               <button className="btn-ghost mt-4 text-xs" onClick={() => refreshLive()} disabled={liveBusy}>

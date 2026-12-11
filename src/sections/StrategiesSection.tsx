@@ -35,6 +35,7 @@ export function StrategiesSection() {
   const [exitRules, setExitRules] = useState('');
   const [stopLoss, setStopLoss] = useState('2');
   const [takeProfit, setTakeProfit] = useState('4');
+  const [trailingStop, setTrailingStop] = useState('1');
   const [busy, setBusy] = useState(false);
 
   const load = () => {
@@ -54,11 +55,12 @@ export function StrategiesSection() {
       exit_rules: exitRules.trim() || null,
       stop_loss_pct: Number(stopLoss) || null,
       take_profit_pct: Number(takeProfit) || null,
+      trailing_stop_pct: Number(trailingStop) || null,
     });
     setBusy(false);
     if (error) return alert('تعذر إضافة الاستراتيجية: ' + error.message);
     await logAudit('strategies', `تم إنشاء استراتيجية جديدة: ${name.trim()}`);
-    setName(''); setEntryRules(''); setExitRules('');
+    setName(''); setEntryRules(''); setExitRules(''); setTrailingStop('1');
     load();
   };
 
@@ -124,7 +126,7 @@ export function StrategiesSection() {
             <label className="label">اسم الاستراتيجية</label>
             <input className="input" placeholder="مثال: اختراق الاتجاه" value={name} onChange={(e) => setName(e.target.value)} />
           </div>
-          <div className="grid grid-cols-2 gap-3">
+          <div className="grid grid-cols-3 gap-3">
             <div>
               <label className="label">وقف الخسارة %</label>
               <input className="input" type="number" step="0.1" value={stopLoss} onChange={(e) => setStopLoss(e.target.value)} />
@@ -132,6 +134,10 @@ export function StrategiesSection() {
             <div>
               <label className="label">جني الربح %</label>
               <input className="input" type="number" step="0.1" value={takeProfit} onChange={(e) => setTakeProfit(e.target.value)} />
+            </div>
+            <div>
+              <label className="label">وقف متتبع %</label>
+              <input className="input" type="number" step="0.1" value={trailingStop} onChange={(e) => setTrailingStop(e.target.value)} />
             </div>
           </div>
           <div>
@@ -192,6 +198,10 @@ export function StrategiesSection() {
               <div className="bg-dark-800 rounded-xl p-3">
                 <p className="text-slate-500 mb-1">جني الربح</p>
                 <p className="font-bold">{formatNumber(s.take_profit_pct)} %</p>
+              </div>
+              <div className="bg-dark-800 rounded-xl p-3">
+                <p className="text-slate-500 mb-1">وقف متتبع</p>
+                <p className="font-bold">{s.trailing_stop_pct != null ? `${formatNumber(s.trailing_stop_pct)} %` : '—'}</p>
               </div>
               <div className="bg-dark-800 rounded-xl p-3">
                 <p className="text-slate-500 mb-1">نسبة النجاح</p>

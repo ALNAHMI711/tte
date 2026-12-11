@@ -107,6 +107,30 @@ async function fetchPrice(host: string, symbol: string): Promise<number | null> 
   }
 }
 
+async function fetchOrderBook(
+  host: string,
+  symbol: string,
+  limit = 10
+): Promise<{ bids: [number, number][]; asks: [number, number][]; spread: number | null } | null> {
+  if (!ALLOWED_HOSTS.has(host)) return null;
+  try {
+    const res = await fetch(
+      `https://${host}/api/v3/depth?symbol=${encodeURIComponent(symbol)}&limit=${limit}`,
+      { signal: AbortSignal.timeout(8000) }
+    );
+    if (!res.ok) return null;
+    const json = await res.json();
+    const bids: [number, number][] = (json?.bids ?? []).slice(0, limit).map((b: string[]) => [Number(b[0]), Number(b[1])]);
+    const asks: [number, number][] = (json?.asks ?? []).slice(0, limit).map((a: string[]) => [Number(a[0]), Number(a[1])]);
+    if (bids.length === 0 || asks.length === 0) return { bids, asks, spread: null };
+    const bestBid = bids[0][0];
+    const bestAsk = asks[0][0];
+    return { bids, asks, spread: bestAsk > 0 ? ((bestAsk - bestBid) / bestAsk) * 100 : null };
+  } catch {
+    return null;
+  }
+}
+
 Deno.serve(async (req: Request) => {
   if (req.method === 'OPTIONS') {
     return new Response(null, { status: 200, headers: corsHeaders });
@@ -134,9 +158,10 @@ Deno.serve(async (req: Request) => {
     }
 
     const host = 'api.binance.com';
-    const [price, klines] = await Promise.all([
+    const [price, klines, book] = await Promise.all([
       fetchPrice(host, symbol),
       fetchKlines(host, symbol, timeframe, 60),
+      fetchOrderBook(host, symbol, 10),
     ]);
 
     let indicators: Record<string, unknown> | null = null;
@@ -206,17 +231,67 @@ Deno.serve(async (req: Request) => {
       }
     }
 
+    // Automatic circuit breaker: if 24h change exceeds the configured threshold,
+    // flip the system to emergency mode and record the event once.
+    let circuitBreakerTriggered = false;
+    if (klines && klines.length >= 2 && price !== null) {
+      const { data: limitsRow } = await supabase
+        .from('risk_limits')
+        .select('circuit_breaker_threshold_pct')
+        .limit(1)
+        .maybeSingle();
+      const threshold = Number(limitsRow?.circuit_breaker_threshold_pct ?? 0);
+      if (threshold > 0) {
+        const firstClose = Number(klines[0].close);
+        const changePct = firstClose > 0 ? ((price - firstClose) / firstClose) * 100 : 0;
+        if (Math.abs(changePct) >= threshold) {
+          const { data: stateRow } = await supabase
+            .from('system_state')
+            .select('id, mode, kill_switch')
+            .limit(1)
+            .maybeSingle();
+          if (stateRow && stateRow.mode !== 'emergency') {
+            await supabase
+              .from('system_state')
+              .update({ mode: 'emergency', kill_switch: true })
+              .eq('id', stateRow.id);
+            await supabase.from('audit_logs').insert({
+              category: 'risk',
+              action: `تفعيل قاطع الدائرة تلقائيًا: تغيّر السعر خلال فترة الرسم ${changePct.toFixed(2)}% تجاوز عتبة ${threshold}% — تحويل النظام إلى وضع الطوارئ وإيقاف التداول`,
+              severity: 'critical',
+            });
+            await supabase.from('alerts').insert({
+              title: 'قاطع الدائرة',
+              message: `تغيّر حاد في السعر (${changePct.toFixed(2)}%) تجاوز عتبة ${threshold}%. تم إيقاف التداول تلقائيًا.`,
+              severity: 'critical',
+            });
+            circuitBreakerTriggered = true;
+          }
+        }
+      }
+    }
+
     return new Response(
       JSON.stringify({
         symbol,
         timeframe,
         price,
         indicators,
+        order_book: book
+          ? {
+              bids: book.bids,
+              asks: book.asks,
+              best_bid: book.bids[0]?.[0] ?? null,
+              best_ask: book.asks[0]?.[0] ?? null,
+              spread_pct: book.spread,
+            }
+          : null,
         klines: klines
           ? klines.map((k, i) => ({ ...k, opened_at: new Date(Date.now() - (klines.length - 1 - i) * 3600_000).toISOString() }))
           : null,
         triggered_alerts: triggeredAlerts,
         filled_limit_orders: filledLimits,
+        circuit_breaker_triggered: circuitBreakerTriggered,
         source: 'binance',
       }),
       { headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
