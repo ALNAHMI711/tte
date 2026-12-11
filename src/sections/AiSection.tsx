@@ -43,14 +43,63 @@ export function AiSection() {
     try {
       const active = strategies.filter((s) => s.status === 'paper' || s.status === 'production');
       const strategy = active[0];
-      const symbols = strategy ? null : null;
-      void symbols;
       const marketRes = await supabase.from('markets').select('symbol').eq('enabled', true).limit(5);
       const symbol = marketRes.data?.[0]?.symbol ?? 'BTCUSDT';
-      let seed = Date.now();
-      const rand = () => { seed = (seed * 9301 + 49297) % 233280; return seed / 233280; };
-      const direction = rand() > 0.55 ? 'long' : rand() > 0.2 ? 'short' : 'neutral';
-      const confidence = Math.round(55 + rand() * 40);
+
+      // Real market analysis: pull live price + indicators from the market-data
+      // server function and score the signal on actual technicals.
+      let direction: AiSignal['direction'] = 'neutral';
+      let confidence = 50;
+      let reasons = '';
+      try {
+        const res = await fetch(
+          `${import.meta.env.VITE_SUPABASE_URL}/functions/v1/market-data?symbol=${encodeURIComponent(symbol)}&timeframe=1h`
+        );
+        const data = await res.json();
+        if (!res.ok || data.error) throw new Error(data.error ?? 'market-data failed');
+        const ind = data.indicators ?? {};
+        const rsi = Number(ind.rsi14);
+        const sma20 = Number(ind.sma20);
+        const sma50 = Number(ind.sma50);
+        const macd = Number(ind.macd);
+        const macdSignal = Number(ind.macd_signal);
+        const price = Number(data.price);
+
+        const factors: { text: string; score: number }[] = [];
+        if (Number.isFinite(rsi)) {
+          if (rsi < 30) factors.push({ text: `RSI ${rsi.toFixed(1)} في تشبع بيعي (فرصة شراء)`, score: 70 });
+          else if (rsi > 70) factors.push({ text: `RSI ${rsi.toFixed(1)} في تشبع شرائي (احتمال هبوط)`, score: 70 });
+          else factors.push({ text: `RSI ${rsi.toFixed(1)} محايد`, score: 50 });
+        }
+        if (Number.isFinite(sma20) && Number.isFinite(sma50)) {
+          if (sma20 > sma50) factors.push({ text: 'المتوسط 20 أعلى من 50 (اتجاه صاعد)', score: 68 });
+          else factors.push({ text: 'المتوسط 20 أدنى من 50 (اتجاه هابط)', score: 68 });
+        }
+        if (Number.isFinite(macd) && Number.isFinite(macdSignal)) {
+          if (macd > macdSignal) factors.push({ text: 'MACD أعلى من خط الإشارة (زخم صاعد)', score: 66 });
+          else factors.push({ text: 'MACD أدنى من خط الإشارة (زخم هابط)', score: 66 });
+        }
+
+        if (factors.length > 0) {
+          const avg = factors.reduce((a, f) => a + f.score, 0) / factors.length;
+          confidence = Math.round(avg);
+          reasons = `تحليل على بيانات حقيقية (السعر ${price}): ` + factors.map((f) => f.text).join('، ') + '.';
+          const bullish =
+            (Number.isFinite(rsi) && rsi < 30) ||
+            (Number.isFinite(sma20) && Number.isFinite(sma50) && sma20 > sma50) ||
+            (Number.isFinite(macd) && Number.isFinite(macdSignal) && macd > macdSignal);
+          const bearish =
+            (Number.isFinite(rsi) && rsi > 70) ||
+            (Number.isFinite(sma20) && Number.isFinite(sma50) && sma20 < sma50) ||
+            (Number.isFinite(macd) && Number.isFinite(macdSignal) && macd < macdSignal);
+          direction = bullish && !bearish ? 'long' : bearish && !bullish ? 'short' : 'neutral';
+        } else {
+          reasons = 'تعذر حساب المؤشرات الفنية لهذا الرمز — الإشارة محايدة.';
+        }
+      } catch {
+        reasons = 'تعذر جلب بيانات السوق الحقيقية — الإشارة محايدة تحسبًا للمخاطر.';
+      }
+
       const { data: created, error } = await supabase
         .from('ai_signals')
         .insert({
@@ -58,7 +107,7 @@ export function AiSection() {
           symbol,
           direction,
           confidence,
-          reasons: `تحليل فني تلقائي: زخم ${direction === 'long' ? 'صاعد' : direction === 'short' ? 'هابط' : 'مسطح'}، ثقة ${confidence}%، بيانات الشموع والمؤشرات للرمز ${symbol}.`,
+          reasons,
           proposed_action: direction === 'long' ? `فتح صفقة شراء على ${symbol}` : direction === 'short' ? `فتح صفقة بيع على ${symbol}` : 'الابتعاد عن السوق الآن',
         })
         .select()
