@@ -155,6 +155,8 @@ Deno.serve(async (req: Request) => {
 
     // Evaluate pending price alerts against the live price.
     const triggeredAlerts: { symbol: string; condition: string; target: number; price: number }[] = [];
+    // Activated limit orders (paper mode).
+    const filledLimits: { id: string; symbol: string; side: string; price: number }[] = [];
     if (price !== null) {
       const { data: pending } = await supabase
         .from('price_alerts')
@@ -177,6 +179,31 @@ Deno.serve(async (req: Request) => {
           triggeredAlerts.push({ symbol: a.symbol, condition: a.condition, target: Number(a.target_price), price });
         }
       }
+
+      // Activate pending paper limit orders whose target price has been reached.
+      const { data: pendingLimits } = await supabase
+        .from('orders')
+        .select('id, symbol, side, price, quantity')
+        .eq('status', 'pending')
+        .eq('order_type', 'limit')
+        .eq('mode', 'paper');
+      for (const o of pendingLimits ?? []) {
+        const target = Number(o.price);
+        // Buy limits fill when price drops to/below target; sells when price rises to/above target.
+        const hit = o.side === 'buy' ? price <= target : price >= target;
+        if (hit) {
+          await supabase
+            .from('orders')
+            .update({ status: 'filled' })
+            .eq('id', o.id);
+          await supabase.from('audit_logs').insert({
+            category: 'orders',
+            action: `أمر محدد (Limit) ${o.side === 'buy' ? 'شراء' : 'بيع'} على ${o.symbol} تفعّل عند السعر ${target} (السعر الحالي ${price})`,
+            severity: 'info',
+          });
+          filledLimits.push({ id: o.id, symbol: o.symbol, side: o.side, price: target });
+        }
+      }
     }
 
     return new Response(
@@ -189,6 +216,7 @@ Deno.serve(async (req: Request) => {
           ? klines.map((k, i) => ({ ...k, opened_at: new Date(Date.now() - (klines.length - 1 - i) * 3600_000).toISOString() }))
           : null,
         triggered_alerts: triggeredAlerts,
+        filled_limit_orders: filledLimits,
         source: 'binance',
       }),
       { headers: { ...corsHeaders, 'Content-Type': 'application/json' } }

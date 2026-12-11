@@ -62,6 +62,16 @@ export function MarketsSection() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selected?.id, selected?.timeframe]);
 
+  // Auto-refresh live market data every 30 seconds for the selected symbol.
+  useEffect(() => {
+    if (!selected) return;
+    const timer = setInterval(() => {
+      refreshLive(selected.symbol, selected.timeframe);
+    }, 30_000);
+    return () => clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selected?.id, selected?.timeframe]);
+
   const addMarket = async () => {
     if (!symbol.trim()) return;
     setBusy(true);
