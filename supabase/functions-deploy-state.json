@@ -7,11 +7,11 @@
     },
     "market-data": {
       "hasChanged": false,
-      "hash": "39615a0e8cccb4af35787f5399abc4cd994bed2d15cc4f9c832e05c7c4200909"
+      "hash": "97745ba8ea547572985b2b7a908e335ec89af759fb715c80c73f016e4d2dc06c"
     },
     "place-order": {
       "hasChanged": false,
-      "hash": "f908158d0653507694db1498b2bc9877bb2beafc1bace2c09c83550e4d679f21"
+      "hash": "168ae6ce36a6facb08dfb03f31c116070f95d6fd1ba84ad62d517ce789dd5638"
     },
     "platform-verify": {
       "hasChanged": false,

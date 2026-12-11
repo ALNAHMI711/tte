@@ -143,6 +143,8 @@ export interface Order {
   order_type: 'market' | 'limit' | 'stop';
   quantity: number;
   price: number | null;
+  stop_price: number | null;
+  exchange_order_id: string | null;
   status: 'pending' | 'filled' | 'cancelled' | 'rejected';
   mode: 'paper' | 'live';
   created_at: string;
@@ -193,6 +195,8 @@ export interface SecuritySettings {
   require_admin_pin: boolean;
   two_fa_enabled: boolean;
   ip_allowlist: string[];
+  webhook_url: string | null;
+  webhook_enabled: boolean;
   updated_at: string;
 }
 

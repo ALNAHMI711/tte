@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { ClipboardList, Plus, Ban, Rocket } from 'lucide-react';
+import { ClipboardList, Plus, Ban, RefreshCw, Rocket } from 'lucide-react';
 import { supabase } from '../lib/supabase';
 import type { Market, Order, PaperAccount, Platform } from '../lib/types';
 import { formatDateTime, formatNumber, logAudit, raiseAlert, useSystemState } from '../lib/helpers';
@@ -19,14 +19,22 @@ const STATUS_STYLE: Record<Order['status'], string> = {
   rejected: 'bg-red-500/15 text-red-400',
 };
 
+const TYPE_LABEL: Record<Order['order_type'], string> = {
+  market: 'سوق',
+  limit: 'محدد',
+  stop: 'وقف',
+};
+
 async function placeLiveOrder(payload: {
   platform_id: string;
   symbol: string;
   side: 'buy' | 'sell';
   quantity: number;
-  order_type: 'market' | 'limit';
+  order_type: 'market' | 'limit' | 'stop';
+  limit_price?: number;
+  stop_price?: number;
   admin_pin: string;
-}): Promise<{ ok: boolean; message?: string; exchangeOrderId?: string; price?: number; error?: string }> {
+}): Promise<{ ok: boolean; pending?: boolean; message?: string; exchangeOrderId?: string; price?: number; error?: string }> {
   const { data: sessionData } = await supabase.auth.getSession();
   const token = sessionData?.session?.access_token ?? import.meta.env.VITE_SUPABASE_ANON_KEY;
   const response = await fetch(`${import.meta.env.VITE_SUPABASE_URL}/functions/v1/place-order`, {
@@ -51,8 +59,9 @@ export function OrdersSection() {
   const [livePlatforms, setLivePlatforms] = useState<Platform[]>([]);
   const [symbol, setSymbol] = useState('');
   const [side, setSide] = useState<'buy' | 'sell'>('buy');
-  const [orderType, setOrderType] = useState<'market' | 'limit'>('market');
+  const [orderType, setOrderType] = useState<'market' | 'limit' | 'stop'>('market');
   const [limitPrice, setLimitPrice] = useState('');
+  const [liveStopPrice, setLiveStopPrice] = useState('');
   const [quantity, setQuantity] = useState('100');
   const [busy, setBusy] = useState(false);
 
@@ -62,6 +71,7 @@ export function OrdersSection() {
   const [adminPin, setAdminPin] = useState('');
   const [liveMessage, setLiveMessage] = useState('');
   const [liveError, setLiveError] = useState('');
+  const [checking, setChecking] = useState(false);
 
   const load = () => {
     supabase.from('orders').select('*').order('created_at', { ascending: false }).limit(50).then(({ data }) => {
@@ -136,6 +146,14 @@ export function OrdersSection() {
       setLiveError('اختر المنصة والرمز أولًا.');
       return;
     }
+    if (orderType === 'limit' && !limitPrice) {
+      setLiveError('أمر Limit يتطلب سعرًا مستهدفًا.');
+      return;
+    }
+    if (orderType === 'stop' && !liveStopPrice) {
+      setLiveError('أمر Stop يتطلب سعر تفعّل.');
+      return;
+    }
     setBusy(true);
     try {
       const gate = await callAdminPin({ action: 'verify', pin: adminPin });
@@ -148,14 +166,20 @@ export function OrdersSection() {
         symbol,
         side,
         quantity: Number(quantity),
-        order_type: 'market',
+        order_type: orderType,
+        limit_price: orderType === 'limit' ? Number(limitPrice) : undefined,
+        stop_price: orderType === 'stop' ? Number(liveStopPrice) : undefined,
         admin_pin: adminPin,
       });
       if (!result.ok) {
         setLiveError(result.error ?? 'فشل إرسال الأمر.');
         return;
       }
-      setLiveMessage(`تم التنفيذ على المنصة — السعر التقريبي ${formatNumber(result.price)} $`);
+      setLiveMessage(
+        result.pending
+          ? 'أُرسل الأمر وهو الآن معلّق على المنصة حتى بلوغ السعر المستهدف. تابع حالته من «متابعة الأوامر المعلّقة».'
+          : `تم التنفيذ على المنصة — السعر التقريبي ${formatNumber(result.price)} $`
+      );
       setAdminPin('');
       load();
     } catch {
@@ -170,6 +194,32 @@ export function OrdersSection() {
     await supabase.from('orders').update({ status: 'cancelled' }).eq('id', o.id);
     await logAudit('orders', `إلغاء الأمر على ${o.symbol}`, 'warning');
     load();
+  };
+
+  // Ask the server to poll Binance for every live Limit/Stop order still open.
+  const checkPending = async () => {
+    setChecking(true);
+    try {
+      const { data: sessionData } = await supabase.auth.getSession();
+      const token = sessionData?.session?.access_token ?? import.meta.env.VITE_SUPABASE_ANON_KEY;
+      const res = await fetch(`${import.meta.env.VITE_SUPABASE_URL}/functions/v1/place-order`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'check_pending' }),
+      });
+      const body = await res.json().catch(() => null);
+      if (res.ok && body?.ok) {
+        const n = (body.updated ?? []).length;
+        setLiveMessage(n > 0 ? `تم تحديث حالة ${n} أمر معلّق من المنصة.` : 'لا تغييرات — الأوامر المعلّقة ما زالت قائمة.');
+        load();
+      } else {
+        setLiveError(body?.error ?? 'تعذر التحقق من الحالة.');
+      }
+    } catch {
+      setLiveError('تعذر الاتصال بالخادم.');
+    } finally {
+      setChecking(false);
+    }
   };
 
   const liveBlocked = state?.kill_switch || state?.mode === 'emergency' || !(state?.mode === 'live' && state?.live_trading_enabled);
@@ -254,7 +304,7 @@ export function OrdersSection() {
             </p>
           ) : (
             <>
-              <div className="grid grid-cols-1 md:grid-cols-4 gap-4 items-end">
+              <div className="grid grid-cols-1 md:grid-cols-5 gap-4 items-end">
                 <div>
                   <label className="label">المنصة</label>
                   <select className="input" value={platformId} onChange={(e) => setPlatformId(e.target.value)}>
@@ -279,9 +329,29 @@ export function OrdersSection() {
                   </select>
                 </div>
                 <div>
+                  <label className="label">النوع</label>
+                  <select className="input" value={orderType} onChange={(e) => setOrderType(e.target.value as 'market' | 'limit' | 'stop')}>
+                    <option value="market">سوق (فوري)</option>
+                    <option value="limit">محدد (Limit)</option>
+                    <option value="stop">وقف (Stop-Limit)</option>
+                  </select>
+                </div>
+                <div>
                   <label className="label">الحجم (بالدولار)</label>
                   <input className="input" type="number" step="1" value={quantity} onChange={(e) => setQuantity(e.target.value)} />
                 </div>
+                {orderType === 'limit' && (
+                  <div>
+                    <label className="label">السعر المستهدف</label>
+                    <input className="input" type="number" step="0.01" placeholder="مثال: 95000" value={limitPrice} onChange={(e) => setLimitPrice(e.target.value)} />
+                  </div>
+                )}
+                {orderType === 'stop' && (
+                  <div>
+                    <label className="label">سعر تفعّل الوقف</label>
+                    <input className="input" type="number" step="0.01" placeholder="مثال: 90000" value={liveStopPrice} onChange={(e) => setLiveStopPrice(e.target.value)} />
+                  </div>
+                )}
               </div>
               <div className="mt-4 max-w-xs">
                 <label className="label">رمز التحقق الإداري</label>
@@ -296,12 +366,23 @@ export function OrdersSection() {
               </div>
               {liveError && <p className="text-sm text-red-400 mt-3">{liveError}</p>}
               {liveMessage && <p className="text-sm text-emerald-400 mt-3">{liveMessage}</p>}
-              <button className="btn-danger mt-4" onClick={placeLiveOrderSafe} disabled={busy || !adminPin || !symbol}>
+              <button
+                className="btn-danger mt-4"
+                onClick={placeLiveOrderSafe}
+                disabled={
+                  busy ||
+                  !adminPin ||
+                  !symbol ||
+                  (orderType === 'limit' && !limitPrice) ||
+                  (orderType === 'stop' && !liveStopPrice)
+                }
+              >
                 <Rocket size={16} />
                 إرسال أمر حقيقي الآن
               </button>
               <p className="text-xs text-slate-500 mt-3">
-                الأمر يُنفَّذ كسوق (Market) على Binance. يمر عبر محرك المخاطر: الحجم، التعرض، وعدد الأوامر في الساعة — وكل محاولة تُسجَّل.
+                الأوامر تُرسل إلى Binance: سوق (فوري)، محدّد (Limit يبقى معلّقًا حتى بلوغ السعر المستهدف)، أو وقف (Stop-Limit يُفعّل عند سعر التفعّل).
+                الأوامر المعلّقة تُتابع حالتها تلقائيًا حتى التنفيذ أو الإلغاء. يمر كل أمر عبر محرك المخاطر، وكل محاولة تُسجَّل.
               </p>
             </>
           )}
@@ -309,7 +390,13 @@ export function OrdersSection() {
       )}
 
       <div className="card overflow-x-auto">
-        <h3 className="font-bold mb-4">سجل الأوامر</h3>
+        <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
+          <h3 className="font-bold">سجل الأوامر</h3>
+          <button className="btn-ghost text-xs" onClick={checkPending} disabled={checking}>
+            <RefreshCw size={14} className={checking ? 'animate-spin' : ''} />
+            متابعة الأوامر المعلّقة
+          </button>
+        </div>
         {orders.length === 0 ? (
           <p className="text-sm text-slate-500">لا أوامر بعد.</p>
         ) : (
@@ -319,6 +406,7 @@ export function OrdersSection() {
                 <th className="text-right pb-2 px-2">الوقت</th>
                 <th className="text-right pb-2 px-2">الرمز</th>
                 <th className="text-right pb-2 px-2">الجانب</th>
+                <th className="text-right pb-2 px-2">النوع</th>
                 <th className="text-right pb-2 px-2">الحجم</th>
                 <th className="text-right pb-2 px-2">السعر</th>
                 <th className="text-right pb-2 px-2">النمط</th>
@@ -334,6 +422,7 @@ export function OrdersSection() {
                   <td className={`py-2 px-2 font-semibold ${o.side === 'buy' ? 'text-emerald-400' : 'text-red-400'}`}>
                     {o.side === 'buy' ? 'شراء' : 'بيع'}
                   </td>
+                  <td className="py-2 px-2 text-xs">{TYPE_LABEL[o.order_type]}</td>
                   <td className="py-2 px-2">{formatNumber(o.quantity)} $</td>
                   <td className="py-2 px-2">{formatNumber(o.price)}</td>
                   <td className="py-2 px-2"><span className={`badge ${o.mode === 'live' ? 'bg-red-500/15 text-red-400' : 'bg-sky-500/15 text-sky-400'}`}>{o.mode === 'live' ? 'حقيقي' : 'تجريبي'}</span></td>

@@ -1,5 +1,39 @@
 import { createClient } from 'npm:@supabase/supabase-js@2.45.4';
 
+// Fire-and-forget external webhook notification (same contract as place-order).
+// The URL is stored in security_settings and validated server-side.
+async function notifyWebhook(supabase: ReturnType<typeof createClient>, payload: Record<string, unknown>): Promise<void> {
+  try {
+    const { data: settings } = await supabase
+      .from('security_settings')
+      .select('webhook_enabled, webhook_url')
+      .eq('id', 1)
+      .maybeSingle();
+    if (!settings?.webhook_enabled || !settings.webhook_url) return;
+    let url: URL;
+    try {
+      url = new URL(settings.webhook_url);
+    } catch {
+      return;
+    }
+    const host = url.hostname.toLowerCase();
+    const isPrivate =
+      (/^127\.|^10\.|^192\.168\.|^169\.254\.|^172\.(1[6-9]|2\d|3[01])\.|^0\./.test(host) ||
+        host === 'localhost' ||
+        host.endsWith('.local') ||
+        host.endsWith('.internal'));
+    if (url.protocol !== 'https:' || isPrivate) return;
+    await fetch(url.toString(), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ source: 'tte-platform', sent_at: new Date().toISOString(), ...payload }),
+      signal: AbortSignal.timeout(8000),
+    });
+  } catch {
+    // Notifications must never break the data flow.
+  }
+}
+
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
@@ -264,6 +298,12 @@ Deno.serve(async (req: Request) => {
               title: 'قاطع الدائرة',
               message: `تغيّر حاد في السعر (${changePct.toFixed(2)}%) تجاوز عتبة ${threshold}%. تم إيقاف التداول تلقائيًا.`,
               severity: 'critical',
+            });
+            await notifyWebhook(supabase, {
+              event: 'circuit_breaker_triggered',
+              symbol,
+              changePct: Number(changePct.toFixed(2)),
+              threshold,
             });
             circuitBreakerTriggered = true;
           }

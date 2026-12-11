@@ -8,14 +8,19 @@ import { SensitiveGate, ChangeAdminPin } from '../components/SensitiveGate';
 function SecurityContent() {
   const [settings, setSettings] = useState<SecuritySettings | null>(null);
   const [ipInput, setIpInput] = useState('');
+  const [webhookUrl, setWebhookUrl] = useState('');
+  const [webhookEnabled, setWebhookEnabled] = useState(false);
   const [busy, setBusy] = useState(false);
   const [saved, setSaved] = useState(false);
 
   useEffect(() => {
     supabase.from('security_settings').select('*').eq('id', 1).maybeSingle().then(({ data }) => {
       if (data) {
-        setSettings(data as SecuritySettings);
-        setIpInput((data as SecuritySettings).ip_allowlist.join(', '));
+        const s = data as SecuritySettings;
+        setSettings(s);
+        setIpInput(s.ip_allowlist.join(', '));
+        setWebhookUrl(s.webhook_url ?? '');
+        setWebhookEnabled(s.webhook_enabled);
       }
     });
   }, []);
@@ -31,12 +36,20 @@ function SecurityContent() {
         require_admin_pin: settings.require_admin_pin,
         two_fa_enabled: settings.two_fa_enabled,
         ip_allowlist: ips,
+        webhook_url: webhookUrl.trim() || null,
+        webhook_enabled: webhookEnabled && Boolean(webhookUrl.trim()),
         updated_at: new Date().toISOString(),
       })
       .eq('id', 1);
     setBusy(false);
     if (error) return alert('تعذر الحفظ: ' + error.message);
-    await logAudit('security', 'تم تحديث إعدادات الأمان', 'critical');
+    await logAudit(
+      'security',
+      webhookEnabled && webhookUrl.trim()
+        ? `تم تحديث إعدادات الأمان — إشعارات Webhook مُفعّلة إلى: ${webhookUrl.trim()}`
+        : 'تم تحديث إعدادات الأمان',
+      'critical'
+    );
     setSaved(true);
     setTimeout(() => setSaved(false), 2000);
   };
@@ -81,6 +94,33 @@ function SecurityContent() {
             />
             تفعيل التحقق بخطوتين للدخول الرئيسي
           </label>
+        </div>
+        <div className="mt-5 pt-4 border-t border-dark-700">
+          <h4 className="font-bold text-sm mb-3">الإشعارات الخارجية (Webhook)</h4>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <div>
+              <label className="label">عنوان Webhook (HTTPS فقط)</label>
+              <input
+                className="input"
+                type="url"
+                placeholder="https://hooks.example.com/xxx"
+                value={webhookUrl}
+                onChange={(e) => setWebhookUrl(e.target.value)}
+              />
+            </div>
+            <label className="flex items-end gap-2 text-sm cursor-pointer pb-2">
+              <input
+                type="checkbox"
+                checked={webhookEnabled}
+                onChange={(e) => setWebhookEnabled(e.target.checked)}
+                className="accent-emerald-500"
+              />
+              إرسال تنبيهات الأوامر الحقيقية والحدث الحرج إلى هذا العنوان
+            </label>
+          </div>
+          <p className="text-xs text-slate-500 mt-2">
+            عند كل أمر حقيقي (إرسال/تنفيذ) يُرسل الخادم إشعارًا بصيغة JSON إلى العنوان — مثال لربطه بـ Discord/Slack أو نظام مراقبة خارجي.
+          </p>
         </div>
         <div className="flex items-center gap-3 mt-5">
           <button className="btn-primary" onClick={save} disabled={busy}>

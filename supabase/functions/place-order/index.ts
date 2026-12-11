@@ -27,7 +27,7 @@ async function hmacSha256Hex(secret: string, message: string): Promise<string> {
 
 interface PlaceResult {
   ok: boolean;
-  status: 'filled' | 'rejected' | 'error';
+  status: 'filled' | 'rejected' | 'error' | 'pending';
   message: string;
   exchangeOrderId?: string;
   executedQty?: number;
@@ -40,7 +40,10 @@ async function binancePlaceOrder(params: {
   environment: 'testnet' | 'live';
   symbol: string;
   side: 'buy' | 'sell';
+  type: 'MARKET' | 'LIMIT' | 'STOP_LOSS_LIMIT' | 'TAKE_PROFIT_LIMIT';
   quantity: number;
+  price?: number;
+  stopPrice?: number;
 }): Promise<PlaceResult> {
   const host = params.environment === 'live' ? 'api.binance.com' : 'testnet.binance.vision';
   if (!ALLOWED_HOSTS.has(host)) {
@@ -50,11 +53,22 @@ async function binancePlaceOrder(params: {
   const query = new URLSearchParams({
     symbol: params.symbol,
     side: params.side.toUpperCase(),
-    type: 'MARKET',
+    type: params.type,
     quantity: String(params.quantity),
     timestamp: String(Date.now()),
     recvWindow: '5000',
   });
+  if (params.type === 'MARKET') {
+    query.set('newOrderRespType', 'FULL');
+  } else {
+    // Resting orders (Limit / Stop-Limit / TP-Limit) need a limit price, and
+    // Stop/TP variants additionally need the trigger price. They stay on the
+    // book until filled or cancelled, so we track them via exchange_order_id.
+    query.set('timeInForce', 'GTC');
+    if (params.price) query.set('price', String(params.price));
+    if (params.stopPrice) query.set('stopPrice', String(params.stopPrice));
+    query.set('newOrderRespType', 'ACK');
+  }
   const signature = await hmacSha256Hex(params.apiSecret, query.toString());
   query.set('signature', signature);
 
@@ -86,6 +100,15 @@ async function binancePlaceOrder(params: {
     }
 
     const executedQty = Number(body.executedQty ?? 0);
+    // A resting order (Limit/Stop) returns no fills yet — status NEW.
+    if (body.status && body.status !== 'FILLED') {
+      return {
+        ok: true,
+        status: 'pending',
+        message: `أُرسل الأمر إلى المنصة وهو الآن معلّق على السلسلة (حالة: ${body.status}).`,
+        exchangeOrderId: String(body.orderId),
+      };
+    }
     const price = Number(body.cummulativeQuoteQty ?? 0) / (executedQty || 1);
     return {
       ok: true,
@@ -101,6 +124,95 @@ async function binancePlaceOrder(params: {
   }
 }
 
+// Fire-and-forget external notification. The URL lives in security_settings and
+// is validated here (HTTPS, no private/localhost hosts) — the browser never
+// sees it. Failures are logged but never block the order flow.
+async function notifyWebhook(supabase: ReturnType<typeof createClient>, payload: Record<string, unknown>): Promise<void> {
+  try {
+    const { data: settings } = await supabase
+      .from('security_settings')
+      .select('webhook_enabled, webhook_url')
+      .eq('id', 1)
+      .maybeSingle();
+    if (!settings?.webhook_enabled || !settings.webhook_url) return;
+    let url: URL;
+    try {
+      url = new URL(settings.webhook_url);
+    } catch {
+      return;
+    }
+    const host = url.hostname.toLowerCase();
+    const isPrivate =
+      !['ip6-localhost', 'ip6-loopback'].includes(host) &&
+      (/^127\.|^10\.|^192\.168\.|^169\.254\.|^172\.(1[6-9]|2\d|3[01])\.|^0\./.test(host) ||
+        host === 'localhost' ||
+        host.endsWith('.local') ||
+        host.endsWith('.internal'));
+    if (url.protocol !== 'https:' || isPrivate) {
+      await supabase.from('audit_logs').insert({
+        category: 'security',
+        action: 'رفض إرسال إشعار Webhook: العنوان ليس HTTPS عامًا صالحًا.',
+        severity: 'warning',
+      });
+      return;
+    }
+    const res = await fetch(url.toString(), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ source: 'tte-platform', sent_at: new Date().toISOString(), ...payload }),
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!res.ok) {
+      await supabase.from('audit_logs').insert({
+        category: 'security',
+        action: `فشل إشعار Webhook الخارجي: استجابة ${res.status}.`,
+        severity: 'warning',
+      });
+    }
+  } catch {
+    // Never let a notification failure break the order flow.
+  }
+}
+
+// Signed GET to /api/v3/order for a live order's current status.
+async function binanceQueryOrder(params: {
+  apiKey: string;
+  apiSecret: string;
+  host: string;
+  symbol: string;
+  exchangeOrderId: string;
+}): Promise<{ ok: boolean; status?: string; executedQty?: number; price?: number; error?: string }> {
+  if (!ALLOWED_HOSTS.has(params.host)) return { ok: false, error: 'مضيف غير مسموح.' };
+  const query = new URLSearchParams({
+    symbol: params.symbol,
+    origClientOrderId: '',
+    orderId: params.exchangeOrderId,
+    timestamp: String(Date.now()),
+    recvWindow: '5000',
+  });
+  const signature = await hmacSha256Hex(params.apiSecret, query.toString());
+  query.set('signature', signature);
+  try {
+    const res = await fetch(`https://${params.host}/api/v3/order?${query.toString()}`, {
+      headers: { 'X-MBX-APIKEY': params.apiKey },
+      signal: AbortSignal.timeout(10_000),
+    });
+    const body = await res.json().catch(() => null);
+    if (!res.ok || !body?.status) return { ok: false, error: `استجابة ${res.status}` };
+    const executedQty = Number(body.executedQty ?? 0);
+    const quoteQty = Number(body.cummulativeQuoteQty ?? 0);
+    const avgPrice = executedQty > 0 ? quoteQty / executedQty : Number(body.price ?? 0);
+    return {
+      ok: true,
+      status: String(body.status),
+      executedQty,
+      price: Number.isFinite(avgPrice) && avgPrice > 0 ? avgPrice : undefined,
+    };
+  } catch {
+    return { ok: false, error: 'فشل الاتصال بالمنصة.' };
+  }
+}
+
 Deno.serve(async (req: Request) => {
   if (req.method === 'OPTIONS') {
     return new Response(null, { status: 200, headers: corsHeaders });
@@ -113,15 +225,82 @@ Deno.serve(async (req: Request) => {
     );
 
     const body = await req.json().catch(() => ({}));
+
+    // Status polling: with action === 'check_pending', verify every live
+    // Limit/Stop order that is resting on Binance and update its status locally.
+    if (body.action === 'check_pending') {
+      const { data: pendingOrders } = await supabase
+        .from('orders')
+        .select('id, platform_id, symbol, side, quantity, price, exchange_order_id, status')
+        .eq('mode', 'live')
+        .eq('status', 'pending')
+        .not('exchange_order_id', 'is', null);
+      const updated: { id: string; status: string }[] = [];
+      for (const o of pendingOrders ?? []) {
+        if (!o.exchange_order_id || !o.platform_id) continue;
+        const { data: platform } = await supabase
+          .from('platforms')
+          .select('name, environment, api_key, api_secret')
+          .eq('id', o.platform_id)
+          .maybeSingle();
+        if (!platform?.api_key || !platform.api_secret) continue;
+        const host = platform.environment === 'live' ? 'api.binance.com' : 'testnet.binance.vision';
+        const result = await binanceQueryOrder({
+          apiKey: platform.api_key,
+          apiSecret: platform.api_secret,
+          host,
+          symbol: o.symbol,
+          exchangeOrderId: o.exchange_order_id,
+        });
+        if (!result.ok || !result.status) continue;
+        if (result.status === 'FILLED' || result.status === 'CANCELED' || result.status === 'EXPIRED' || result.status === 'REJECTED') {
+          const newStatus = result.status === 'FILLED' ? 'filled' : result.status === 'REJECTED' ? 'rejected' : 'cancelled';
+          await supabase.from('orders').update({ status: newStatus }).eq('id', o.id);
+          await supabase.from('audit_logs').insert({
+            category: 'orders',
+            action: `تحديث أمر حقيقي معلّق على ${o.symbol}: ${o.side === 'buy' ? 'شراء' : 'بيع'} — الحالة النهائية ${result.status}${result.price ? ` بسعر ${result.price}` : ''}`,
+            severity: newStatus === 'filled' ? 'critical' : 'warning',
+          });
+          if (newStatus === 'filled') {
+            await supabase.from('alerts').insert({
+              title: 'تنفيذ أمر حقيقي معلّق',
+              message: `${o.side === 'buy' ? 'شراء' : 'بيع'} بقيمة ${o.quantity}$ من ${o.symbol} نُفّذ على المنصة.`,
+              severity: 'critical',
+            });
+            await notifyWebhook(supabase, { event: 'live_order_filled', symbol: o.symbol, side: o.side, quantity: o.quantity, orderId: o.id });
+          }
+          updated.push({ id: o.id, status: newStatus });
+        }
+      }
+      return new Response(JSON.stringify({ ok: true, updated }), {
+        headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+      });
+    }
+
     const platformId = body.platform_id as string | undefined;
     const symbol = String(body.symbol ?? '').toUpperCase();
     const side = body.side === 'sell' ? 'sell' : 'buy';
-    const orderType = body.order_type === 'limit' ? 'limit' : 'market';
+    const rawType = String(body.order_type ?? 'market');
+    const orderType = ['market', 'limit', 'stop'].includes(rawType) ? rawType : 'market';
     const quantity = Number(body.quantity);
+    const limitPrice = Number(body.limit_price);
+    const stopPrice = Number(body.stop_price);
     const adminPin = String(body.admin_pin ?? '');
 
     if (!platformId || !symbol || !Number.isFinite(quantity) || quantity <= 0) {
       return new Response(JSON.stringify({ error: 'بيانات الأمر غير مكتملة' }), {
+        status: 400,
+        headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+      });
+    }
+    if (orderType === 'limit' && (!Number.isFinite(limitPrice) || limitPrice <= 0)) {
+      return new Response(JSON.stringify({ error: 'أمر Limit يتطلب سعرًا مستهدفًا صالحًا.' }), {
+        status: 400,
+        headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+      });
+    }
+    if (orderType === 'stop' && (!Number.isFinite(stopPrice) || stopPrice <= 0)) {
+      return new Response(JSON.stringify({ error: 'أمر Stop يتطلب سعر تفعّل صالحًا.' }), {
         status: 400,
         headers: { ...corsHeaders, 'Content-Type': 'application/json' },
       });
@@ -267,14 +446,8 @@ Deno.serve(async (req: Request) => {
       );
     }
 
-    // 5. Place the order — market orders only for now; limit orders need a price param.
-    if (orderType === 'limit') {
-      return new Response(JSON.stringify({ error: 'الأوامر المحددة (Limit) غير مدعومة بعد — استخدم أوامر السوق.' }), {
-        status: 400,
-        headers: { ...corsHeaders, 'Content-Type': 'application/json' },
-      });
-    }
-
+    // 5. Place the order. Limit and Stop orders rest on the book and are
+    // tracked by exchange_order_id until market-data polls their status.
     if (platform.exchange !== 'binance') {
       return new Response(JSON.stringify({ error: 'التنفيذ الحقيقي مدعوم حاليًا لمنصات Binance فقط.' }), {
         status: 400,
@@ -309,7 +482,12 @@ Deno.serve(async (req: Request) => {
     const info = await exchangeInfo.json().catch(() => null);
     const lotFilter = info?.symbols?.[0]?.filters?.find((f: { filterType: string }) => f.filterType === 'LOT_SIZE');
     const stepSize = Number(lotFilter?.stepSize ?? 0.0001);
-    let baseQty = quantity / marketPrice;
+    // For resting orders the operator's target price IS the reference price;
+    // market orders use the live ticker for the USD -> base quantity conversion.
+    let referencePrice = marketPrice;
+    if (orderType === 'limit' && Number.isFinite(limitPrice)) referencePrice = limitPrice;
+    if (orderType === 'stop' && Number.isFinite(stopPrice)) referencePrice = stopPrice;
+    let baseQty = quantity / referencePrice;
     baseQty = Math.floor(baseQty / stepSize) * stepSize;
     // Trim floating point noise to the step's decimals.
     const decimals = (String(lotFilter?.stepSize ?? '0.0001').split('.')[1] ?? '').length;
@@ -322,13 +500,30 @@ Deno.serve(async (req: Request) => {
       );
     }
 
+    // Round the trigger/limit prices to the symbol's price tick (PRICE_FILTER).
+    const tickFilter = info?.symbols?.[0]?.filters?.find((f: { filterType: string }) => f.filterType === 'PRICE_FILTER');
+    const tickSize = Number(tickFilter?.tickSize ?? 0.01);
+    const tickDecimals = (String(tickFilter?.tickSize ?? '0.01').split('.')[1] ?? '').length;
+    const roundToTick = (p: number) => Number((Math.floor(p / tickSize) * tickSize).toFixed(tickDecimals));
+
+    const binanceType =
+      orderType === 'market'
+        ? 'MARKET'
+        : orderType === 'limit'
+          ? 'LIMIT'
+          : side === 'sell'
+            ? 'STOP_LOSS_LIMIT'
+            : 'TAKE_PROFIT_LIMIT';
     const result = await binancePlaceOrder({
       apiKey: platform.api_key ?? '',
       apiSecret: platform.api_secret ?? '',
       environment: platform.environment,
       symbol,
       side,
+      type: binanceType,
       quantity: baseQty,
+      price: orderType !== 'market' ? roundToTick(referencePrice) : undefined,
+      stopPrice: orderType === 'stop' ? roundToTick(stopPrice) : undefined,
     });
 
     // 6. Record the order + audit trail regardless of outcome.
@@ -338,29 +533,52 @@ Deno.serve(async (req: Request) => {
       side,
       order_type: orderType,
       quantity,
-      price: result.price ?? marketPrice,
-      status: result.status === 'filled' ? 'filled' : result.status === 'rejected' ? 'rejected' : 'pending',
+      price: orderType !== 'market' ? referencePrice : result.price ?? marketPrice,
+      stop_price: orderType === 'stop' ? stopPrice : null,
+      exchange_order_id: result.exchangeOrderId ?? null,
+      status: result.status === 'filled' ? 'filled' : result.status === 'pending' ? 'pending' : result.status === 'rejected' ? 'rejected' : 'pending',
       mode: 'live',
     });
 
     await supabase.from('audit_logs').insert({
       category: 'orders',
-      action: result.ok
-        ? `أمر حقيقي منفّذ: ${side === 'buy' ? 'شراء' : 'بيع'} ${quantity}$ من ${symbol} على ${platform.name} (معرّف المنصة: ${result.exchangeOrderId})`
-        : `فشل أمر حقيقي على ${symbol} عبر ${platform.name}: ${result.message}`,
+      action: !result.ok
+        ? `فشل أمر حقيقي على ${symbol} عبر ${platform.name}: ${result.message}`
+        : result.status === 'pending'
+          ? `أمر حقيقي معلّق (${orderType === 'limit' ? 'Limit' : 'Stop'}): ${side === 'buy' ? 'شراء' : 'بيع'} ${quantity}$ من ${symbol} على ${platform.name} — يُتابَع حتى التنفيذ (معرّف المنصة: ${result.exchangeOrderId})`
+          : `أمر حقيقي منفّذ: ${side === 'buy' ? 'شراء' : 'بيع'} ${quantity}$ من ${symbol} على ${platform.name} (معرّف المنصة: ${result.exchangeOrderId})`,
       severity: result.ok ? 'critical' : 'warning',
-      details: { baseQty, marketPrice, exchangeOrderId: result.exchangeOrderId ?? null },
+      details: { baseQty, marketPrice, referencePrice, exchangeOrderId: result.exchangeOrderId ?? null },
     });
 
     if (result.ok) {
       await supabase.from('alerts').insert({
-        title: 'أمر حقيقي منفّذ',
-        message: `${side === 'buy' ? 'شراء' : 'بيع'} بقيمة ${quantity}$ من ${symbol} على ${platform.name}.`,
+        title: result.status === 'pending' ? 'أمر حقيقي معلّق' : 'أمر حقيقي منفّذ',
+        message:
+          result.status === 'pending'
+            ? `${side === 'buy' ? 'شراء' : 'بيع'} بقيمة ${quantity}$ من ${symbol} على ${platform.name} — ${orderType === 'limit' ? 'أمر Limit' : 'أمر Stop'} معلّق على السلسلة.`
+            : `${side === 'buy' ? 'شراء' : 'بيع'} بقيمة ${quantity}$ من ${symbol} على ${platform.name}.`,
         severity: 'critical',
       });
-      return new Response(JSON.stringify({ ok: true, message: result.message, exchangeOrderId: result.exchangeOrderId, price: result.price ?? marketPrice }), {
-        headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+      await notifyWebhook(supabase, {
+        event: result.status === 'pending' ? 'live_order_pending' : 'live_order_filled',
+        symbol,
+        side,
+        quantity,
+        orderType,
+        platform: platform.name,
+        exchangeOrderId: result.exchangeOrderId ?? null,
       });
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          message: result.message,
+          pending: result.status === 'pending',
+          exchangeOrderId: result.exchangeOrderId,
+          price: result.price ?? marketPrice,
+        }),
+        { headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+      );
     }
 
     return new Response(JSON.stringify({ error: result.message }), {
