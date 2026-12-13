@@ -86,13 +86,17 @@ export function OrdersSection() {
     supabase
       .from('platforms')
       .select('*')
-      .eq('environment', 'live')
+      .in('environment', ['live', 'testnet'])
       .eq('connection_status', 'connected')
       .eq('trade_perm', true)
       .then(({ data }) => {
         if (data) {
-          setLivePlatforms(data as Platform[]);
-          setPlatformId((prev) => prev || (data as Platform[])[0]?.id || '');
+          // Prefer the testnet platform by default so the first execution is safe.
+          const sorted = [...(data as Platform[])].sort(
+            (a, b) => (a.environment === 'testnet' ? 0 : 1) - (b.environment === 'testnet' ? 0 : 1)
+          );
+          setLivePlatforms(sorted);
+          setPlatformId((prev) => prev || sorted[0]?.id || '');
         }
       });
   };
@@ -222,7 +226,15 @@ export function OrdersSection() {
     }
   };
 
-  const liveBlocked = state?.kill_switch || state?.mode === 'emergency' || !(state?.mode === 'live' && state?.live_trading_enabled);
+  const livePlatformsAll = livePlatforms;
+  const hasTestnet = livePlatformsAll.some((p) => p.environment === 'testnet');
+  const liveBlocked =
+    state?.kill_switch ||
+    state?.mode === 'emergency' ||
+    // Testnet trading is allowed in any mode as long as live trading is enabled;
+    // real-money trading requires live mode. If only testnet platforms exist,
+    // don't hard-block the form — the server enforces the exact rules.
+    !(state?.live_trading_enabled || state?.mode === 'live') && !hasTestnet;
 
   return (
     <div className="space-y-6">
@@ -296,11 +308,11 @@ export function OrdersSection() {
           <h3 className="font-bold mb-4 flex items-center gap-2 text-red-400"><Rocket size={18} /> أمر حقيقي — أموال فعلية</h3>
           {liveBlocked ? (
             <p className="text-sm text-red-300">
-              التداول الحقيقي غير مُفعّل. اذهب إلى قسم «Live Trading» وفعّله بعد استكمال الشروط.
+              التداول الحقيقي غير مُفعّل. فعّله من قسم «Live Trading» — حتى للتجربة على Testnet.
             </p>
           ) : livePlatforms.length === 0 ? (
             <p className="text-sm text-amber-300">
-              لا توجد منصة حقيقية متصلة بصلاحية تداول. أضف منصة Binance حقيقية واضغط «اختبار الاتصال» حتى تنجح.
+              لا توجد منصة متصلة بصلاحية تداول. أضف منصة Binance واضغط «اختبار الاتصال» حتى تنجح.
             </p>
           ) : (
             <>
@@ -309,7 +321,9 @@ export function OrdersSection() {
                   <label className="label">المنصة</label>
                   <select className="input" value={platformId} onChange={(e) => setPlatformId(e.target.value)}>
                     {livePlatforms.map((p) => (
-                      <option key={p.id} value={p.id}>{p.name}</option>
+                      <option key={p.id} value={p.id}>
+                        {p.name} {p.environment === 'testnet' ? '(Testnet — أموال تجريبية)' : '(حساب حقيقي)'}
+                      </option>
                     ))}
                   </select>
                 </div>

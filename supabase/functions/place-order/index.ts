@@ -348,17 +348,20 @@ Deno.serve(async (req: Request) => {
     }
 
     // 2. Hard gate: live mode + live trading enabled + no kill switch / emergency.
-    if (state.kill_switch || state.mode === 'emergency' || state.mode !== 'live' || !state.live_trading_enabled) {
+    if (state.kill_switch || state.mode === 'emergency') {
       await supabase.from('audit_logs').insert({
         category: 'orders',
-        action: 'رفض أمر حقيقي: النظام ليس في وضع التداول الحقيقي أو مفتاح الإيقاف مُفعّل',
+        action: 'رفض أمر حقيقي: مفتاح الإيقاف يعمل أو النظام في وضع الطوارئ',
         severity: 'critical',
       });
       return new Response(
-        JSON.stringify({ error: 'مرفوض: التداول الحقيقي غير مُفعّل أو مفتاح الإيقاف يعمل.' }),
+        JSON.stringify({ error: 'مرفوض: مفتاح الإيقاف يعمل أو النظام في وضع الطوارئ.' }),
         { status: 403, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
       );
     }
+
+    // Testnet execution only requires live-trading enablement (fake money).
+    // Live-money execution additionally requires the system to be in live mode.
 
     // 3. Risk engine checks.
     const { data: limits } = await supabase.from('risk_limits').select('*').eq('id', 1).maybeSingle();
@@ -434,14 +437,49 @@ Deno.serve(async (req: Request) => {
         headers: { ...corsHeaders, 'Content-Type': 'application/json' },
       });
     }
-    if (platform.environment !== 'live' || platform.connection_status !== 'connected' || !platform.trade_perm) {
+    if (platform.environment !== 'testnet' && platform.environment !== 'live') {
+      await supabase.from('audit_logs').insert({
+        category: 'orders',
+        action: `رفض أمر حقيقي: بيئة المنصة ${platform.name} غير معروفة`,
+        severity: 'critical',
+      });
+      return new Response(
+        JSON.stringify({ error: 'مرفوض: بيئة المنصة غير صالحة.' }),
+        { status: 403, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+      );
+    }
+    // Live money requires the system in live mode + live trading explicitly on;
+    // testnet keys only require live trading enabled (money there is fake).
+    if (platform.environment === 'live' && (state.mode !== 'live' || !state.live_trading_enabled)) {
+      await supabase.from('audit_logs').insert({
+        category: 'orders',
+        action: 'رفض أمر على حساب حقيقي: النظام ليس في وضع Live أو التداول الحقيقي غير مُفعّل',
+        severity: 'critical',
+      });
+      return new Response(
+        JSON.stringify({ error: 'مرفوض: التنفيذ على حساب حقيقي يتطلب تفعيل Live Trading أولًا.' }),
+        { status: 403, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+      );
+    }
+    if (!state.live_trading_enabled) {
+      await supabase.from('audit_logs').insert({
+        category: 'orders',
+        action: 'رفض أمر حقيقي: التداول الحقيقي (حتى على Testnet) غير مُفعّل',
+        severity: 'critical',
+      });
+      return new Response(
+        JSON.stringify({ error: 'مرفوض: فعّل Live Trading أولًا (حتى للتجربة على Testnet).' }),
+        { status: 403, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+      );
+    }
+    if (platform.connection_status !== 'connected' || !platform.trade_perm) {
       await supabase.from('audit_logs').insert({
         category: 'orders',
         action: `رفض أمر حقيقي: المنصة ${platform.name} غير جاهزة (بيئة/اتصال/صلاحية)`,
         severity: 'critical',
       });
       return new Response(
-        JSON.stringify({ error: 'مرفوض: المنصة يجب أن تكون حقيقية، متصلة، وبصلاحية تداول. اضغط «اختبار الاتصال» أولًا.' }),
+        JSON.stringify({ error: 'مرفوض: المنصة يجب أن تكون متصلة وبصلاحية تداول. اضغط «اختبار الاتصال» أولًا.' }),
         { status: 403, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
       );
     }
@@ -538,27 +576,29 @@ Deno.serve(async (req: Request) => {
       exchange_order_id: result.exchangeOrderId ?? null,
       status: result.status === 'filled' ? 'filled' : result.status === 'pending' ? 'pending' : result.status === 'rejected' ? 'rejected' : 'pending',
       mode: 'live',
+      // environment recorded via audit details below
     });
 
     await supabase.from('audit_logs').insert({
       category: 'orders',
       action: !result.ok
-        ? `فشل أمر حقيقي على ${symbol} عبر ${platform.name}: ${result.message}`
+        ? `فشل أمر حقيقي على ${symbol} عبر ${platform.name} (بيئة ${platform.environment === 'testnet' ? 'Testnet' : 'Live'}): ${result.message}`
         : result.status === 'pending'
-          ? `أمر حقيقي معلّق (${orderType === 'limit' ? 'Limit' : 'Stop'}): ${side === 'buy' ? 'شراء' : 'بيع'} ${quantity}$ من ${symbol} على ${platform.name} — يُتابَع حتى التنفيذ (معرّف المنصة: ${result.exchangeOrderId})`
-          : `أمر حقيقي منفّذ: ${side === 'buy' ? 'شراء' : 'بيع'} ${quantity}$ من ${symbol} على ${platform.name} (معرّف المنصة: ${result.exchangeOrderId})`,
+          ? `أمر حقيقي معلّق (${orderType === 'limit' ? 'Limit' : 'Stop'}) على ${platform.environment === 'testnet' ? 'Testnet' : 'حساب حقيقي'}: ${side === 'buy' ? 'شراء' : 'بيع'} ${quantity}$ من ${symbol} عبر ${platform.name} — يُتابَع حتى التنفيذ (معرّف المنصة: ${result.exchangeOrderId})`
+          : `أمر حقيقي منفّذ على ${platform.environment === 'testnet' ? 'Testnet' : 'حساب حقيقي'}: ${side === 'buy' ? 'شراء' : 'بيع'} ${quantity}$ من ${symbol} عبر ${platform.name} (معرّف المنصة: ${result.exchangeOrderId})`,
       severity: result.ok ? 'critical' : 'warning',
-      details: { baseQty, marketPrice, referencePrice, exchangeOrderId: result.exchangeOrderId ?? null },
+      details: { baseQty, marketPrice, referencePrice, exchangeOrderId: result.exchangeOrderId ?? null, environment: platform.environment },
     });
 
     if (result.ok) {
+      const envLabel = platform.environment === 'testnet' ? 'تجريبي على Testnet' : 'حقيقي';
       await supabase.from('alerts').insert({
-        title: result.status === 'pending' ? 'أمر حقيقي معلّق' : 'أمر حقيقي منفّذ',
+        title: result.status === 'pending' ? `أمر ${envLabel} معلّق` : `أمر ${envLabel} منفّذ`,
         message:
           result.status === 'pending'
-            ? `${side === 'buy' ? 'شراء' : 'بيع'} بقيمة ${quantity}$ من ${symbol} على ${platform.name} — ${orderType === 'limit' ? 'أمر Limit' : 'أمر Stop'} معلّق على السلسلة.`
+            ? `${side === 'buy' ? 'شراء' : 'بيع'} بقيمة ${quantity}$ من ${symbol} على ${platform.name} — ${orderType === 'limit' ? 'أمر Limit' : 'أمر Stop'} معلّق على المنصة.`
             : `${side === 'buy' ? 'شراء' : 'بيع'} بقيمة ${quantity}$ من ${symbol} على ${platform.name}.`,
-        severity: 'critical',
+        severity: platform.environment === 'testnet' ? 'warning' : 'critical',
       });
       await notifyWebhook(supabase, {
         event: result.status === 'pending' ? 'live_order_pending' : 'live_order_filled',
