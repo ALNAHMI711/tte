@@ -180,6 +180,77 @@ Deno.serve(async (req: Request) => {
     let symbol = (url.searchParams.get('symbol') ?? '').toUpperCase();
     let timeframe = url.searchParams.get('timeframe') ?? '1h';
 
+    // Sweep mode: no symbol given (background heartbeat) — check prices for
+    // ALL watched symbols so alerts and paper limit orders fire on any of them.
+    if (!symbol) {
+      const { data: watched } = await supabase.from('markets').select('symbol').eq('enabled', true);
+      const sweepSymbols = [...new Set((watched ?? []).map((m) => m.symbol))];
+      const triggeredAlertsSweep: { symbol: string; condition: string; target: number; price: number }[] = [];
+      const filledLimitsSweep: { id: string; symbol: string; side: string; price: number }[] = [];
+      const sweepResults = await Promise.all(
+        sweepSymbols.map(async (sym) => {
+          const p = await fetchPrice('api.binance.com', sym);
+          return { sym, p };
+        })
+      );
+      const priceBySymbol = new Map(sweepResults.filter((r) => r.p !== null).map((r) => [r.sym, r.p!]));
+
+      const { data: allAlerts } = await supabase
+        .from('price_alerts')
+        .select('id, symbol, condition, target_price')
+        .eq('active', true);
+      for (const a of allAlerts ?? []) {
+        const p = priceBySymbol.get(a.symbol);
+        if (p === undefined) continue;
+        const hit =
+          (a.condition === 'above' && p >= Number(a.target_price)) ||
+          (a.condition === 'below' && p <= Number(a.target_price));
+        if (hit) {
+          await supabase.from('price_alerts').update({ active: false, triggered_at: new Date().toISOString() }).eq('id', a.id);
+          await supabase.from('alerts').insert({
+            title: `تنبيه سعر ${a.symbol}`,
+            message: `السعر ${p} ${a.condition === 'above' ? 'ارتفع فوق' : 'هبط تحت'} ${a.target_price}.`,
+            severity: 'warning',
+          });
+          triggeredAlertsSweep.push({ symbol: a.symbol, condition: a.condition, target: Number(a.target_price), price: p });
+        }
+      }
+
+      const { data: allPendingLimits } = await supabase
+        .from('orders')
+        .select('id, symbol, side, price, quantity')
+        .eq('status', 'pending')
+        .eq('order_type', 'limit')
+        .eq('mode', 'paper');
+      for (const o of allPendingLimits ?? []) {
+        const p = priceBySymbol.get(o.symbol);
+        if (p === undefined) continue;
+        const target = Number(o.price);
+        const hit = o.side === 'buy' ? p <= target : p >= target;
+        if (hit) {
+          await supabase.from('orders').update({ status: 'filled' }).eq('id', o.id);
+          await supabase.from('audit_logs').insert({
+            category: 'orders',
+            action: `أمر محدد (Limit) ${o.side === 'buy' ? 'شراء' : 'بيع'} على ${o.symbol} تفعّل عند السعر ${target} (السعر الحالي ${p})`,
+            severity: 'info',
+          });
+          filledLimitsSweep.push({ id: o.id, symbol: o.symbol, side: o.side, price: target });
+        }
+      }
+
+      return new Response(
+        JSON.stringify({
+          sweep: true,
+          checked_symbols: sweepSymbols,
+          triggered_alerts: triggeredAlertsSweep,
+          filled_limit_orders: filledLimitsSweep,
+          source: 'binance',
+        }),
+        { headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+      );
+    }
+
+    let timeframe2: string;
     if (!symbol) {
       const { data: first } = await supabase
         .from('markets')
@@ -188,8 +259,11 @@ Deno.serve(async (req: Request) => {
         .limit(1)
         .maybeSingle();
       symbol = first?.symbol ?? 'BTCUSDT';
-      timeframe = first?.timeframe ?? '1h';
+      timeframe2 = first?.timeframe ?? '1h';
+    } else {
+      timeframe2 = timeframe;
     }
+    timeframe = timeframe2;
 
     const host = 'api.binance.com';
     const [price, klines, book] = await Promise.all([
