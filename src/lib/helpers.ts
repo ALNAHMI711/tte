@@ -116,3 +116,20 @@ export function useRecentAudit(limit = 10) {
   }, [limit]);
   return logs;
 }
+
+// Background heartbeat: keeps price alerts, pending limit-order activation, and
+// the automatic circuit breaker working even when no section fetches live data.
+// market-data runs with verify_jwt=false, so an anonymous call is enough.
+export function useMarketHeartbeat(intervalMs = 60_000) {
+  useEffect(() => {
+    let timer: number;
+    const beat = () => {
+      fetch(`${import.meta.env.VITE_SUPABASE_URL}/functions/v1/market-data`, {
+        method: 'POST',
+      }).catch(() => {});
+    };
+    beat();
+    timer = window.setInterval(beat, intervalMs);
+    return () => window.clearInterval(timer);
+  }, [intervalMs]);
+}

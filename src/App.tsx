@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { ShieldCheck, Menu, X, AlertTriangle } from 'lucide-react';
 import { NAV_ITEMS } from './lib/nav';
-import { MODE_COLORS, MODE_LABELS, useSystemState } from './lib/helpers';
+import { MODE_COLORS, MODE_LABELS, useSystemState, useMarketHeartbeat } from './lib/helpers';
 import { HomeSection } from './sections/HomeSection';
 import { PlatformsSection } from './sections/PlatformsSection';
 import { MarketsSection } from './sections/MarketsSection';
@@ -37,6 +37,9 @@ export default function App() {
   const [active, setActive] = useState('home');
   const [menuOpen, setMenuOpen] = useState(false);
   const state = useSystemState();
+  // Keeps alerts, pending limit orders, and the circuit breaker running in the
+  // background even when the markets section is not open.
+  useMarketHeartbeat();
   const currentItem = NAV_ITEMS.find((i) => i.id === active);
 
   const sidebar = (
