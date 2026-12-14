@@ -1,6 +1,7 @@
 import { useState } from 'react';
-import { ShieldCheck, Menu, X, AlertTriangle } from 'lucide-react';
+import { ShieldCheck, Menu, X, AlertTriangle, LogOut } from 'lucide-react';
 import { NAV_ITEMS } from './lib/nav';
+import { supabase } from './lib/supabase';
 import { MODE_COLORS, MODE_LABELS, useSystemState, useMarketHeartbeat } from './lib/helpers';
 import { HomeSection } from './sections/HomeSection';
 import { PlatformsSection } from './sections/PlatformsSection';
@@ -91,6 +92,15 @@ export default function App() {
             {state && (
               <span className={`badge ${MODE_COLORS[state.mode]}`}>{MODE_LABELS[state.mode]}</span>
             )}
+            <button
+              className="btn-ghost text-xs px-2"
+              onClick={() => supabase.auth.signOut()}
+              aria-label="تسجيل الخروج"
+              title="تسجيل الخروج"
+            >
+              <LogOut size={15} />
+              <span className="hidden sm:inline">خروج</span>
+            </button>
           </div>
         </div>
       </header>

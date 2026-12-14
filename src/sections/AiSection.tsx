@@ -2,7 +2,8 @@ import { useEffect, useState } from 'react';
 import { BrainCircuit, ShieldCheck, ShieldX, RefreshCw } from 'lucide-react';
 import { supabase } from '../lib/supabase';
 import type { AiSignal, PaperAccount, Strategy } from '../lib/types';
-import { formatDateTime, formatNumber, logAudit } from '../lib/helpers';
+import { fetchMarketData, formatDateTime, formatNumber, logAudit, useSystemState } from '../lib/helpers';
+import { evaluateSignal } from '../lib/trading';
 
 const DIRECTION_LABEL: Record<AiSignal['direction'], string> = {
   long: 'شراء (Long)',
@@ -28,6 +29,7 @@ export function AiSection() {
   const [signals, setSignals] = useState<AiSignal[]>([]);
   const [strategies, setStrategies] = useState<Strategy[]>([]);
   const [busy, setBusy] = useState(false);
+  const systemState = useSystemState();
 
   const load = () => {
     supabase.from('ai_signals').select('*').order('created_at', { ascending: false }).limit(30).then(({ data }) => {
@@ -43,14 +45,17 @@ export function AiSection() {
     try {
       const active = strategies.filter((s) => s.status === 'paper' || s.status === 'production');
       const strategy = active[0];
-      const symbols = strategy ? null : null;
-      void symbols;
-      const marketRes = await supabase.from('markets').select('symbol').eq('enabled', true).limit(5);
+      const marketRes = await supabase
+        .from('markets')
+        .select('symbol, timeframe')
+        .eq('enabled', true)
+        .limit(1);
       const symbol = marketRes.data?.[0]?.symbol ?? 'BTCUSDT';
-      let seed = Date.now();
-      const rand = () => { seed = (seed * 9301 + 49297) % 233280; return seed / 233280; };
-      const direction = rand() > 0.55 ? 'long' : rand() > 0.2 ? 'short' : 'neutral';
-      const confidence = Math.round(55 + rand() * 40);
+      const timeframe = marketRes.data?.[0]?.timeframe ?? '1h';
+      const market = await fetchMarketData(symbol, timeframe, 120);
+      const evaluation = evaluateSignal(market.price, market.indicators);
+      const { direction, confidence } = evaluation;
+
       const { data: created, error } = await supabase
         .from('ai_signals')
         .insert({
@@ -58,59 +63,85 @@ export function AiSection() {
           symbol,
           direction,
           confidence,
-          reasons: `تحليل فني تلقائي: زخم ${direction === 'long' ? 'صاعد' : direction === 'short' ? 'هابط' : 'مسطح'}، ثقة ${confidence}%، بيانات الشموع والمؤشرات للرمز ${symbol}.`,
-          proposed_action: direction === 'long' ? `فتح صفقة شراء على ${symbol}` : direction === 'short' ? `فتح صفقة بيع على ${symbol}` : 'الابتعاد عن السوق الآن',
+          reasons: evaluation.reasons.join(' '),
+          proposed_action:
+            direction === 'long'
+              ? `دراسة فتح صفقة شراء تجريبية على ${symbol}`
+              : direction === 'short'
+                ? `دراسة فتح صفقة بيع تجريبية على ${symbol}`
+                : 'الابتعاد عن السوق الآن لعدم كفاية الأدلة',
         })
         .select()
         .maybeSingle();
-      if (error || !created) throw new Error(error?.message ?? 'no row');
-      // Risk engine auto-review: reject low-confidence signals, cap exposure otherwise.
+      if (error || !created) throw new Error(error?.message ?? 'تعذر حفظ الإشارة.');
+
       let decision: AiSignal['risk_engine_decision'] = 'approved';
       let reason = 'داخل حدود المخاطر المسموحة.';
-      if (confidence < 60) {
+      if (systemState?.kill_switch || systemState?.mode === 'emergency') {
+        decision = 'rejected';
+        reason = 'مفتاح الإيقاف أو وضع الطوارئ مفعّل.';
+      } else if (direction === 'neutral') {
+        decision = 'rejected';
+        reason = 'الإشارة محايدة أو بيانات المؤشرات غير كافية.';
+      } else if (confidence < 60) {
         decision = 'rejected';
         reason = 'الثقة أقل من الحد الأدنى (60%).';
       }
+
       await supabase
         .from('ai_signals')
         .update({ risk_engine_decision: decision, risk_engine_reason: reason })
         .eq('id', (created as AiSignal).id);
-      await logAudit('ai', `إشارة ذكاء اصطناعي جديدة على ${symbol} — قرار محرك المخاطر: ${DECISION_LABEL[decision]}`, decision === 'rejected' ? 'info' : 'warning');
+      await logAudit(
+        'ai',
+        `إشارة تحليلية جديدة على ${symbol} من مؤشرات السوق — قرار محرك المخاطر: ${DECISION_LABEL[decision]}`,
+        decision === 'rejected' ? 'info' : 'warning',
+      );
 
-      // Auto-copy: if the linked strategy has auto-copy enabled, place a paper
-      // order sized from its stop-loss config (default 100$) — paper only.
-      if (decision === 'approved' && direction !== 'neutral' && strategy?.auto_copy) {
-        const size = Math.min(Number(strategy.take_profit_pct ?? 100) * 25 || 100, 500);
-        const { data: acc } = await supabase.from('paper_accounts').select('*').eq('id', 1).maybeSingle();
+      // Auto-copy remains paper-only and now uses the actual market price.
+      if (
+        decision === 'approved' &&
+        direction !== 'neutral' &&
+        strategy?.auto_copy &&
+        market.price &&
+        market.price > 0
+      ) {
+        const size = Math.min(Number(strategy.take_profit_pct ?? 4) * 25 || 100, 500);
+        const [{ data: acc }, { data: openRows }] = await Promise.all([
+          supabase.from('paper_accounts').select('*').eq('id', 1).maybeSingle(),
+          supabase.from('paper_positions').select('quantity').eq('status', 'open'),
+        ]);
         const acct = acc as PaperAccount | null;
-        const price = size * (0.98 + Math.random() * 0.04);
-        await supabase.from('paper_positions').insert({
-          symbol,
-          side: direction,
-          quantity: size,
-          entry_price: size,
-          current_price: price,
-          pnl: 0,
-        });
-        if (acct) {
-          await supabase
-            .from('paper_accounts')
-            .update({ balance: acct.balance - size, updated_at: new Date().toISOString() })
-            .eq('id', 1);
+        const openExposure = (openRows ?? []).reduce(
+          (total, row) => total + Number(row.quantity),
+          0,
+        );
+        if (acct && openExposure + size <= acct.balance) {
+          const { error: positionError } = await supabase.from('paper_positions').insert({
+            symbol,
+            side: direction,
+            quantity: size,
+            entry_price: market.price,
+            current_price: market.price,
+            pnl: 0,
+          });
+          if (!positionError) {
+            await supabase.from('audit_logs').insert({
+              category: 'ai',
+              action: `نسخ تلقائي: صفقة تجريبية ${direction === 'long' ? 'شراء' : 'بيع'} ${size}$ على ${symbol} عند سعر ${market.price} بناءً على إشارة معتمدة`,
+              severity: 'info',
+            });
+          }
         }
-        await supabase.from('audit_logs').insert({
-          category: 'ai',
-          action: `نسخ تلقائي: أمر تجريبي ${direction === 'long' ? 'شراء' : 'بيع'} ${size}$ على ${symbol} بناءً على إشارة معتمدة`,
-          severity: 'info',
-        });
       }
 
       load();
+    } catch (error) {
+      alert(error instanceof Error ? error.message : 'تعذر توليد الإشارة من بيانات السوق.');
     } finally {
       setBusy(false);
     }
   };
-
   const override = async (s: AiSignal, decision: 'approved' | 'rejected') => {
     await supabase
       .from('ai_signals')
@@ -125,7 +156,7 @@ export function AiSection() {
       <div className="card flex flex-wrap items-center justify-between gap-3">
         <div>
           <h3 className="font-bold flex items-center gap-2"><BrainCircuit size={18} className="text-emerald-400" /> محرك الإشارات</h3>
-          <p className="text-xs text-slate-500 mt-1">الذكاء الاصطناعي يقترح فقط — القرار النهائي دائمًا لمحرك المخاطر.</p>
+          <p className="text-xs text-slate-500 mt-1">الإشارة تُحسب من مؤشرات السوق الفعلية وتقترح فقط — القرار النهائي دائمًا لمحرك المخاطر.</p>
         </div>
         <button className="btn-primary" onClick={generateSignal} disabled={busy}>
           <RefreshCw size={16} />

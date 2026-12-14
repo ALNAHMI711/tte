@@ -1,4 +1,5 @@
 import { createClient } from 'npm:@supabase/supabase-js@2.45.4';
+import { requireAdmin, unauthorizedResponse } from '../_shared/auth.ts';
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -20,13 +21,15 @@ Deno.serve(async (req: Request) => {
   }
 
   try {
+    if (!(await requireAdmin(req))) return unauthorizedResponse(corsHeaders);
+
     const supabase = createClient(
       Deno.env.get('SUPABASE_URL')!,
       Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!
     );
 
     const body = await req.json().catch(() => ({}));
-    const action = body.action as 'verify' | 'change';
+    const action = body.action as 'status' | 'verify' | 'change' | 'setup';
 
     const { data: state, error: stateErr } = await supabase
       .from('system_state')
@@ -36,6 +39,25 @@ Deno.serve(async (req: Request) => {
     if (stateErr || !state) {
       return new Response(JSON.stringify({ error: 'تعذر قراءة حالة النظام' }), {
         status: 500,
+        headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+      });
+    }
+
+    const pinConfigured = Boolean(state.admin_pin_hash && state.admin_pin_salt);
+    if (action === 'status') {
+      return new Response(JSON.stringify({ ok: true, setup_required: !pinConfigured }), {
+        headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+      });
+    }
+    if (!pinConfigured && action !== 'setup') {
+      return new Response(
+        JSON.stringify({ error: 'لم يُضبط رمز إداري بعد.', setup_required: true }),
+        { status: 409, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+      );
+    }
+    if (pinConfigured && action === 'setup') {
+      return new Response(JSON.stringify({ error: 'الرمز الإداري مضبوط مسبقًا.' }), {
+        status: 409,
         headers: { ...corsHeaders, 'Content-Type': 'application/json' },
       });
     }
@@ -86,6 +108,36 @@ Deno.serve(async (req: Request) => {
       await supabase.from('audit_logs').insert({
         category: 'security',
         action: 'تحقق إداري ناجح عبر الخادم',
+        severity: 'critical',
+      });
+      return new Response(JSON.stringify({ ok: true }), {
+        headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+      });
+    }
+
+    if (action === 'setup') {
+      const newPin = String(body.new_pin ?? '');
+      if (!/^\d{4,8}$/.test(newPin)) {
+        return new Response(
+          JSON.stringify({ error: 'الرمز الجديد يجب أن يكون من 4 إلى 8 أرقام.' }),
+          { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+        );
+      }
+      const salt = crypto.getRandomValues(new Uint8Array(16));
+      const saltHex = [...salt].map((b) => b.toString(16).padStart(2, '0')).join('');
+      const newHash = await sha256Hex(`${newPin}:${saltHex}`);
+      await supabase
+        .from('system_state')
+        .update({
+          admin_pin_hash: newHash,
+          admin_pin_salt: saltHex,
+          admin_pin_attempts: 0,
+          admin_pin_locked_until: null,
+        })
+        .eq('id', 1);
+      await supabase.from('audit_logs').insert({
+        category: 'security',
+        action: 'تم إنشاء رمز الدخول الإداري لأول مرة',
         severity: 'critical',
       });
       return new Response(JSON.stringify({ ok: true }), {

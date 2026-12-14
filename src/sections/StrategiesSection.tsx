@@ -2,7 +2,8 @@ import { useEffect, useState } from 'react';
 import { FlaskConical, Plus, CheckCircle2, Copy } from 'lucide-react';
 import { supabase } from '../lib/supabase';
 import type { Strategy } from '../lib/types';
-import { formatNumber, logAudit, raiseAlert } from '../lib/helpers';
+import { fetchMarketData, formatNumber, logAudit, raiseAlert } from '../lib/helpers';
+import { runSmaBacktest } from '../lib/trading';
 
 const STATUS_LABEL: Record<Strategy['status'], string> = {
   draft: 'مسودة',
@@ -48,6 +49,10 @@ export function StrategiesSection() {
 
   const addStrategy = async () => {
     if (!name.trim()) return;
+    const numeric = [stopLoss, takeProfit, trailingStop].map(Number);
+    if (numeric.some((value) => !Number.isFinite(value) || value < 0 || value > 100)) {
+      return alert('أدخل نسب وقف الخسارة وجني الربح والوقف المتتبع بين 0 و100.');
+    }
     setBusy(true);
     const { error } = await supabase.from('strategies').insert({
       name: name.trim(),
@@ -65,28 +70,69 @@ export function StrategiesSection() {
   };
 
   const runBacktest = async (s: Strategy) => {
-    await supabase.from('strategies').update({ status: 'backtesting' }).eq('id', s.id);
-    load();
-    // Deterministic mock backtest — a real run would execute against candle data
-    // server-side. Results depend only on the strategy id so they are stable.
-    let seed = [...s.id].reduce((a, c) => a + c.charCodeAt(0), 0);
-    const rand = () => { seed = (seed * 9301 + 49297) % 233280; return seed / 233280; };
-    const results = {
-      total_trades: 40 + Math.floor(rand() * 120),
-      win_rate: Math.round(38 + rand() * 30),
-      profit_factor: Number((0.9 + rand() * 0.9).toFixed(2)),
-      max_drawdown_pct: Number((4 + rand() * 10).toFixed(1)),
-    };
-    await new Promise((r) => setTimeout(r, 900));
-    await supabase
+    setBusy(true);
+    const { error: statusError } = await supabase
       .from('strategies')
-      .update({ status: 'paper', backtest_results: results })
+      .update({ status: 'backtesting' })
       .eq('id', s.id);
-    await logAudit('strategies', `انتهى Backtest للاستراتيجية ${s.name}: نسبة نجاح ${results.win_rate}%`, 'info');
-    await raiseAlert('نتيجة Backtest', `الاستراتيجية «${s.name}» أنجزت الاختبار التاريخي ونسبتها ${results.win_rate}%.`, 'info');
+    if (statusError) {
+      setBusy(false);
+      return alert('تعذر بدء الاختبار التاريخي: ' + statusError.message);
+    }
     load();
-  };
 
+    try {
+      const { data: marketRows } = await supabase
+        .from('markets')
+        .select('symbol, timeframe')
+        .eq('enabled', true)
+        .limit(1);
+      const symbol = marketRows?.[0]?.symbol ?? 'BTCUSDT';
+      const timeframe = marketRows?.[0]?.timeframe ?? '1h';
+      const market = await fetchMarketData(symbol, timeframe, 500);
+      // Binance's final kline is still forming; a backtest must use closed
+      // candles only so the result does not change as the candle develops.
+      const closes = (market.klines ?? []).slice(0, -1).map((candle) => candle.close);
+      if (closes.length < 60) {
+        throw new Error('لا توجد شموع مغلقة كافية لإجراء اختبار تاريخي موثوق.');
+      }
+
+      const result = runSmaBacktest(closes, {
+        stopLossPct: s.stop_loss_pct,
+        takeProfitPct: s.take_profit_pct,
+        feePct: 0.1,
+      });
+      const results = {
+        ...result,
+        data_points: closes.length,
+        symbol,
+        timeframe,
+      };
+
+      const { error } = await supabase
+        .from('strategies')
+        .update({ status: 'paper', backtest_results: results })
+        .eq('id', s.id);
+      if (error) throw new Error(error.message);
+
+      await logAudit(
+        'strategies',
+        `انتهى Backtest حقيقي للاستراتيجية ${s.name} على ${symbol} (${timeframe}): ${result.total_trades} صفقة، عائد ${result.total_return_pct}%`,
+        'info',
+      );
+      await raiseAlert(
+        'نتيجة Backtest',
+        `الاستراتيجية «${s.name}» أنجزت الاختبار على ${closes.length} شمعة مغلقة؛ العائد ${result.total_return_pct}% ونسبة الصفقات الرابحة ${result.win_rate}%.`,
+        'info',
+      );
+    } catch (error) {
+      await supabase.from('strategies').update({ status: 'draft' }).eq('id', s.id);
+      alert(error instanceof Error ? error.message : 'تعذر إكمال الاختبار التاريخي.');
+    } finally {
+      setBusy(false);
+      load();
+    }
+  };
   const advance = async (s: Strategy) => {
     const next = NEXT_STATUS[s.status];
     if (!next) return;
@@ -168,7 +214,7 @@ export function StrategiesSection() {
                 </div>
               </div>
               <div className="flex flex-wrap gap-2">
-                <button className="btn-ghost text-xs" onClick={() => runBacktest(s)} disabled={s.status === 'backtesting'}>
+                <button className="btn-ghost text-xs" onClick={() => runBacktest(s)} disabled={busy || s.status === 'backtesting'}>
                   تشغيل Backtest
                 </button>
                 {NEXT_STATUS[s.status] && (
@@ -190,7 +236,7 @@ export function StrategiesSection() {
                 )}
               </div>
             </div>
-            <div className="grid grid-cols-2 md:grid-cols-4 gap-3 text-xs mb-3">
+            <div className="grid grid-cols-2 md:grid-cols-5 gap-3 text-xs mb-3">
               <div className="bg-dark-800 rounded-xl p-3">
                 <p className="text-slate-500 mb-1">وقف الخسارة</p>
                 <p className="font-bold">{formatNumber(s.stop_loss_pct)} %</p>
@@ -210,6 +256,10 @@ export function StrategiesSection() {
               <div className="bg-dark-800 rounded-xl p-3">
                 <p className="text-slate-500 mb-1">أقصى تراجع</p>
                 <p className="font-bold">{s.backtest_results ? `${s.backtest_results.max_drawdown_pct} %` : '—'}</p>
+              </div>
+              <div className="bg-dark-800 rounded-xl p-3">
+                <p className="text-slate-500 mb-1">عائد الاختبار</p>
+                <p className="font-bold">{s.backtest_results?.total_return_pct != null ? `${s.backtest_results.total_return_pct} %` : '—'}</p>
               </div>
             </div>
             {(s.entry_rules || s.exit_rules) && (

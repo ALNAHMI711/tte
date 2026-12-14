@@ -2,7 +2,8 @@ import { useEffect, useMemo, useState } from 'react';
 import { Plus, RefreshCw, TrendingUp, TrendingDown, Bell, BellOff } from 'lucide-react';
 import { supabase } from '../lib/supabase';
 import type { Market, MarketDataResponse, OrderBookLevel, PriceAlert } from '../lib/types';
-import { formatNumber, logAudit } from '../lib/helpers';
+import { fetchMarketData, formatNumber, logAudit } from '../lib/helpers';
+import { isValidSymbol, normalizeSymbol } from '../lib/trading';
 
 const TIMEFRAMES = ['5m', '15m', '1h', '4h', '1d'];
 
@@ -40,14 +41,7 @@ export function MarketsSection() {
     if (!target) return;
     setLiveBusy(true);
     try {
-      const params = new URLSearchParams({ symbol: target, timeframe: tf ?? selected?.timeframe ?? '1h' });
-      const res = await fetch(`${import.meta.env.VITE_SUPABASE_URL}/functions/v1/market-data?${params}`);
-      const body = await res.json().catch(() => null);
-      if (res.ok && body && !body.error) {
-        setLive(body as MarketDataResponse);
-      } else {
-        setLive(null);
-      }
+      setLive(await fetchMarketData(target, tf ?? selected?.timeframe ?? '1h'));
     } catch {
       setLive(null);
     } finally {
@@ -73,12 +67,13 @@ export function MarketsSection() {
   }, [selected?.id, selected?.timeframe]);
 
   const addMarket = async () => {
-    if (!symbol.trim()) return;
+    const normalized = normalizeSymbol(symbol);
+    if (!isValidSymbol(normalized)) return alert('أدخل رمزًا صحيحًا مثل BTCUSDT.');
     setBusy(true);
-    const { error } = await supabase.from('markets').insert({ symbol: symbol.trim().toUpperCase(), timeframe });
+    const { error } = await supabase.from('markets').insert({ symbol: normalized, timeframe });
     setBusy(false);
     if (error) return alert('تعذر إضافة الرمز: ' + error.message);
-    await logAudit('markets', `تمت متابعة رمز جديد: ${symbol.trim().toUpperCase()}`);
+    await logAudit('markets', `تمت متابعة رمز جديد: ${normalized}`);
     setSymbol('');
     load();
   };

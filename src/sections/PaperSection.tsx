@@ -2,7 +2,8 @@ import { useEffect, useState } from 'react';
 import { Bot, TrendingUp, TrendingDown } from 'lucide-react';
 import { supabase } from '../lib/supabase';
 import type { PaperAccount, PaperPosition } from '../lib/types';
-import { formatNumber, logAudit } from '../lib/helpers';
+import { fetchMarketData, formatNumber, logAudit } from '../lib/helpers';
+import { calculatePaperPnl, isValidSymbol, normalizeSymbol } from '../lib/trading';
 
 export function PaperSection() {
   const [account, setAccount] = useState<PaperAccount | null>(null);
@@ -10,6 +11,7 @@ export function PaperSection() {
   const [symbol, setSymbol] = useState('BTCUSDT');
   const [side, setSide] = useState<'long' | 'short'>('long');
   const [size, setSize] = useState('500');
+  const [busy, setBusy] = useState(false);
 
   const load = () => {
     supabase.from('paper_accounts').select('*').eq('id', 1).maybeSingle().then(({ data }) => data && setAccount(data as PaperAccount));
@@ -21,27 +23,82 @@ export function PaperSection() {
   useEffect(load, []);
 
   const openPosition = async () => {
+    const normalizedSymbol = normalizeSymbol(symbol);
     const qty = Number(size);
-    if (!qty || qty <= 0) return;
-    const { data: acc } = await supabase.from('paper_accounts').select('*').eq('id', 1).maybeSingle();
-    const account2 = acc as PaperAccount | null;
-    if (account2 && qty > account2.balance) return alert('الحجم يتجاوز الرصيد المتاح.');
-    const price = qty * (0.98 + Math.random() * 0.04);
-    const { error } = await supabase.from('paper_positions').insert({
-      symbol, side, quantity: qty, entry_price: qty, current_price: price, pnl: 0,
-    });
-    if (error) return alert('تعذر فتح الصفقة: ' + error.message);
-    await logAudit('paper', `فتح صفقة تجريبية ${side === 'long' ? 'شراء' : 'بيع'} على ${symbol} بحجم ${qty}$`);
-    load();
+    if (!isValidSymbol(normalizedSymbol)) return alert('أدخل رمزًا صحيحًا مثل BTCUSDT.');
+    if (!Number.isFinite(qty) || qty <= 0) return alert('أدخل حجمًا أكبر من صفر.');
+
+    setBusy(true);
+    try {
+      const [{ data: acc }, { data: openRows }, market] = await Promise.all([
+        supabase.from('paper_accounts').select('*').eq('id', 1).maybeSingle(),
+        supabase.from('paper_positions').select('quantity').eq('status', 'open'),
+        fetchMarketData(normalizedSymbol, '1h'),
+      ]);
+      const account2 = acc as PaperAccount | null;
+      const openExposure = (openRows ?? []).reduce(
+        (total, row) => total + Number(row.quantity),
+        0,
+      );
+      if (!account2) throw new Error('تعذر قراءة الحساب التجريبي.');
+      if (openExposure + qty > account2.balance) {
+        return alert('الحجم يتجاوز الرصيد المتاح بعد احتساب الصفقات المفتوحة.');
+      }
+      if (!market.price || market.price <= 0) {
+        throw new Error(`تعذر جلب السعر الحقيقي للرمز ${normalizedSymbol}.`);
+      }
+
+      const { error } = await supabase.from('paper_positions').insert({
+        symbol: normalizedSymbol,
+        side,
+        quantity: qty,
+        entry_price: market.price,
+        current_price: market.price,
+        pnl: 0,
+      });
+      if (error) throw new Error(error.message);
+      await logAudit(
+        'paper',
+        `فتح صفقة تجريبية ${side === 'long' ? 'شراء' : 'بيع'} على ${normalizedSymbol} بحجم ${qty}$ عند سعر ${market.price}`,
+      );
+      load();
+    } catch (error) {
+      alert(error instanceof Error ? error.message : 'تعذر فتح الصفقة التجريبية.');
+    } finally {
+      setBusy(false);
+    }
   };
 
   const closePosition = async (p: PaperPosition) => {
-    const current = p.quantity * (0.97 + Math.random() * 0.06);
-    const pnl = p.side === 'long' ? current - p.entry_price : p.entry_price - current;
-    const { data: acc } = await supabase.from('paper_accounts').select('*').eq('id', 1).maybeSingle();
-    const account2 = acc as PaperAccount | null;
-    if (account2) {
-      await supabase
+    if (p.status !== 'open') return;
+    setBusy(true);
+    try {
+      const market = await fetchMarketData(p.symbol, '1h');
+      if (!market.price || market.price <= 0) {
+        throw new Error(`تعذر جلب السعر الحقيقي للرمز ${p.symbol}.`);
+      }
+      const pnl = calculatePaperPnl(p.side, p.quantity, p.entry_price, market.price);
+      const { data: acc } = await supabase
+        .from('paper_accounts')
+        .select('*')
+        .eq('id', 1)
+        .maybeSingle();
+      const account2 = acc as PaperAccount | null;
+      if (!account2) throw new Error('تعذر قراءة الحساب التجريبي.');
+
+      const { error: positionError } = await supabase
+        .from('paper_positions')
+        .update({
+          status: 'closed',
+          current_price: market.price,
+          pnl,
+          closed_at: new Date().toISOString(),
+        })
+        .eq('id', p.id)
+        .eq('status', 'open');
+      if (positionError) throw new Error(positionError.message);
+
+      const { error: accountError } = await supabase
         .from('paper_accounts')
         .update({
           balance: account2.balance + pnl,
@@ -49,15 +106,19 @@ export function PaperSection() {
           updated_at: new Date().toISOString(),
         })
         .eq('id', 1);
-    }
-    await supabase
-      .from('paper_positions')
-      .update({ status: 'closed', current_price: current, pnl, closed_at: new Date().toISOString() })
-      .eq('id', p.id);
-    await logAudit('paper', `إغلاق صفقة ${p.symbol} بنتيجة ${pnl >= 0 ? '+' : ''}${pnl.toFixed(2)}$`);
-    load();
-  };
+      if (accountError) throw new Error(accountError.message);
 
+      await logAudit(
+        'paper',
+        `إغلاق صفقة ${p.symbol} عند سعر ${market.price} بنتيجة ${pnl >= 0 ? '+' : ''}${pnl.toFixed(2)}$`,
+      );
+      load();
+    } catch (error) {
+      alert(error instanceof Error ? error.message : 'تعذر إغلاق الصفقة التجريبية.');
+    } finally {
+      setBusy(false);
+    }
+  };
   const reset = async () => {
     if (!confirm('إعادة تعيين الحساب التجريبي إلى 100,000$؟ ستُحذف الصفقات المفتوحة.')) return;
     await supabase.from('paper_accounts').update({ starting_balance: 100000, balance: 100000, equity: 100000, updated_at: new Date().toISOString() }).eq('id', 1);
@@ -112,7 +173,7 @@ export function PaperSection() {
             <label className="label">الحجم ($)</label>
             <input className="input" type="number" value={size} onChange={(e) => setSize(e.target.value)} />
           </div>
-          <button className="btn-primary" onClick={openPosition}>فتح الصفقة</button>
+          <button className="btn-primary" onClick={openPosition} disabled={busy}>{busy ? "جارٍ جلب السعر…" : "فتح الصفقة"}</button>
         </div>
       </div>
 
@@ -151,7 +212,7 @@ export function PaperSection() {
                   </td>
                   <td className="py-2 px-2">
                     {p.status === 'open' && (
-                      <button className="text-xs text-emerald-400 hover:underline" onClick={() => closePosition(p)}>إغلاق</button>
+                      <button className="text-xs text-emerald-400 hover:underline" onClick={() => closePosition(p)} disabled={busy}>إغلاق</button>
                     )}
                   </td>
                 </tr>

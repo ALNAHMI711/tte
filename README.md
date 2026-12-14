@@ -25,3 +25,46 @@
 12. تحديثات GitHub والاستراتيجيات.
 
 > لا يوجد نظام تداول يضمن الربح أو نسبة نجاح ثابتة. الهدف هنا هو بناء نظام قابل للاختبار والتدقيق ويمنع المخاطر غير المصرح بها.
+
+## التشغيل المحلي
+
+المتطلبات: Node.js 20 أو أحدث، ومشروع Supabase.
+
+```bash
+npm ci
+cp .env.example .env.local
+# ضع VITE_SUPABASE_URL وVITE_SUPABASE_ANON_KEY في .env.local
+npm run dev
+```
+
+## إعداد المشغّل الإداري وقاعدة البيانات
+
+1. أنشئ مستخدمًا واحدًا للمشغّل من Supabase Auth، وعطّل التسجيل العام من إعدادات المصادقة.
+2. امنح المستخدم دور الإدارة داخل `app_metadata`، على سبيل المثال من SQL Editor بعد استبدال البريد:
+
+```sql
+update auth.users
+set raw_app_meta_data = coalesce(raw_app_meta_data, '{}'::jsonb) || '{"role":"admin"}'::jsonb
+where email = 'operator@example.com';
+```
+
+3. طبّق ترحيلات `supabase/migrations` بالترتيب، ثم انشر Edge Functions الأربعة:
+   `admin-pin` و`market-data` و`platform-verify` و`place-order`.
+4. سجّل الدخول من الواجهة، ثم افتح قسمًا حساسًا وأنشئ رمز PIN إداريًا جديدًا.
+   الترحيل الأمني يلغي رمز PIN الافتراضي القديم إذا كان ما يزال مستخدمًا.
+5. ابدأ دائمًا بـ Paper Trading أو Binance Testnet. لا تفعّل Live Trading إلا بعد اختبار
+   الاتصال والأوامر والحدود على Testnet، وبمفتاح API بلا صلاحية سحب.
+
+> ترحيل `20261212000000_secure_operator_access.sql` يزيل وصول الزوار المجهولين.
+> طبّقه فقط بعد إنشاء حساب المشغّل الإداري حتى لا تُقفل اللوحة عنك.
+
+## الفحوصات
+
+```bash
+npm test
+npm run typecheck
+npm run build
+```
+
+تشمل الاختبارات حساب ربح/خسارة Paper من حركة السعر الفعلية، وتقييم الإشارة
+من المؤشرات، والاختبار التاريخي لتقاطع المتوسطات مع الرسوم ووقف الخسارة وجني الربح.

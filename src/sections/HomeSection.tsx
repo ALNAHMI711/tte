@@ -31,7 +31,7 @@ export function HomeSection() {
     setBusy(true);
     const { error } = await supabase
       .from('system_state')
-      .update({ mode: flow.next, updated_at: new Date().toISOString() })
+      .update({ mode: flow.next, live_trading_enabled: false, updated_at: new Date().toISOString() })
       .eq('id', 1);
     setBusy(false);
     if (error) return alert('تعذر تغيير الحالة: ' + error.message);

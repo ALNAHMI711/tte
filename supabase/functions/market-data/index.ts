@@ -1,8 +1,9 @@
 import { createClient } from 'npm:@supabase/supabase-js@2.45.4';
+import { requireAdmin, unauthorizedResponse } from '../_shared/auth.ts';
 
 // Fire-and-forget external webhook notification (same contract as place-order).
 // The URL is stored in security_settings and validated server-side.
-async function notifyWebhook(supabase: ReturnType<typeof createClient>, payload: Record<string, unknown>): Promise<void> {
+async function notifyWebhook(supabase: ReturnType<typeof createClient<any>>, payload: Record<string, unknown>): Promise<void> {
   try {
     const { data: settings } = await supabase
       .from('security_settings')
@@ -12,7 +13,7 @@ async function notifyWebhook(supabase: ReturnType<typeof createClient>, payload:
     if (!settings?.webhook_enabled || !settings.webhook_url) return;
     let url: URL;
     try {
-      url = new URL(settings.webhook_url);
+      url = new URL(String(settings.webhook_url));
     } catch {
       return;
     }
@@ -41,6 +42,15 @@ const corsHeaders = {
 };
 
 const ALLOWED_HOSTS = new Set(['api.binance.com', 'testnet.binance.vision']);
+const ALLOWED_TIMEFRAMES = new Map<string, number>([
+  ['1m', 60_000],
+  ['5m', 5 * 60_000],
+  ['15m', 15 * 60_000],
+  ['30m', 30 * 60_000],
+  ['1h', 60 * 60_000],
+  ['4h', 4 * 60 * 60_000],
+  ['1d', 24 * 60 * 60_000],
+]);
 
 // Rough technical-indicator calculations over Binance klines.
 interface Kline {
@@ -171,6 +181,8 @@ Deno.serve(async (req: Request) => {
   }
 
   try {
+    if (!(await requireAdmin(req))) return unauthorizedResponse(corsHeaders);
+
     const supabase = createClient(
       Deno.env.get('SUPABASE_URL')!,
       Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!
@@ -179,12 +191,30 @@ Deno.serve(async (req: Request) => {
     const url = new URL(req.url);
     let symbol = (url.searchParams.get('symbol') ?? '').toUpperCase();
     let timeframe = url.searchParams.get('timeframe') ?? '1h';
+    const requestedLimit = Number(url.searchParams.get('limit') ?? 60);
+    const candleLimit = Number.isFinite(requestedLimit)
+      ? Math.min(500, Math.max(60, Math.trunc(requestedLimit)))
+      : 60;
+
+    if (!ALLOWED_TIMEFRAMES.has(timeframe)) {
+      return new Response(JSON.stringify({ error: 'إطار زمني غير مدعوم.' }), {
+        status: 400,
+        headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+      });
+    }
+    if (symbol && !/^[A-Z0-9]{5,20}$/.test(symbol)) {
+      return new Response(JSON.stringify({ error: 'رمز سوق غير صالح.' }), {
+        status: 400,
+        headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+      });
+    }
 
     // Sweep mode: no symbol given (background heartbeat) — check prices for
     // ALL watched symbols so alerts and paper limit orders fire on any of them.
     if (!symbol) {
       const { data: watched } = await supabase.from('markets').select('symbol').eq('enabled', true);
-      const sweepSymbols = [...new Set((watched ?? []).map((m) => m.symbol))];
+      const sweepSymbols = [...new Set((watched ?? []).map((m) => String(m.symbol).toUpperCase()))]
+        .filter((sym) => /^[A-Z0-9]{5,20}$/.test(sym));
       const triggeredAlertsSweep: { symbol: string; condition: string; target: number; price: number }[] = [];
       const filledLimitsSweep: { id: string; symbol: string; side: string; price: number }[] = [];
       const sweepResults = await Promise.all(
@@ -268,7 +298,7 @@ Deno.serve(async (req: Request) => {
     const host = 'api.binance.com';
     const [price, klines, book] = await Promise.all([
       fetchPrice(host, symbol),
-      fetchKlines(host, symbol, timeframe, 60),
+      fetchKlines(host, symbol, timeframe, candleLimit),
       fetchOrderBook(host, symbol, 10),
     ]);
 
@@ -401,7 +431,7 @@ Deno.serve(async (req: Request) => {
             }
           : null,
         klines: klines
-          ? klines.map((k, i) => ({ ...k, opened_at: new Date(Date.now() - (klines.length - 1 - i) * 3600_000).toISOString() }))
+          ? klines.map((k, i) => ({ ...k, opened_at: new Date(Date.now() - (klines.length - 1 - i) * (ALLOWED_TIMEFRAMES.get(timeframe) ?? 3600_000)).toISOString() }))
           : null,
         triggered_alerts: triggeredAlerts,
         filled_limit_orders: filledLimits,

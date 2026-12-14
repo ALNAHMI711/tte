@@ -60,6 +60,16 @@ export function GithubSection() {
 
   const addUpdate = async () => {
     if (!title.trim()) return;
+    if (url.trim()) {
+      try {
+        const parsed = new URL(url.trim());
+        if (parsed.protocol !== 'https:' || parsed.hostname !== 'github.com') {
+          return alert('رابط المصدر يجب أن يكون رابط HTTPS على github.com.');
+        }
+      } catch {
+        return alert('رابط المصدر غير صالح.');
+      }
+    }
     setBusy(true);
     const { error } = await supabase
       .from('github_updates')
@@ -75,16 +85,17 @@ export function GithubSection() {
     const idx = STAGES.indexOf(u.stage);
     const nextStage = STAGES[idx + 1];
     if (!nextStage) return;
-    // Simulated pipeline checks — real implementation runs these in CI/edge functions.
+    // This console is a manual release checklist. It does not run CI checks
+    // itself, so the audit trail must not claim that automated checks passed.
     let status: GithubUpdate['status'] = 'passed';
-    let notes: string | null = 'فحص آلي ناجح.';
+    let notes: string | null = 'أكّد المشغّل إكمال هذه المرحلة يدويًا.';
     if (nextStage === 'approval') {
       status = 'pending';
       notes = 'بانتظار موافقة إدارية صريحة.';
     }
     if (nextStage === 'deployed') {
       status = 'deployed';
-      notes = 'نُشرت نسخة مثبتة قابلة للرجوع.';
+      notes = 'أكّد المشغّل نشر نسخة مثبتة قابلة للرجوع.';
     }
     await supabase.from('github_updates').update({ stage: nextStage, status, notes }).eq('id', u.id);
     await logAudit('github', `التحديث «${u.title}» وصل إلى مرحلة ${STAGE_LABEL[nextStage]}`, nextStage === 'deployed' ? 'warning' : 'info');
@@ -98,7 +109,7 @@ export function GithubSection() {
   };
 
   const approve = async (u: GithubUpdate) => {
-    await supabase.from('github_updates').update({ status: 'approved', notes: 'تمت الموافقة الإدارية.' }).eq('id', u.id);
+    await supabase.from('github_updates').update({ status: 'passed', notes: 'تمت الموافقة الإدارية؛ يمكن الآن تأكيد النشر.' }).eq('id', u.id);
     await logAudit('github', `موافقة إدارية على التحديث «${u.title}»`, 'critical');
     load();
   };

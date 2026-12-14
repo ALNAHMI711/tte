@@ -1,4 +1,5 @@
 import { createClient } from 'npm:@supabase/supabase-js@2.45.4';
+import { requireAdmin, unauthorizedResponse } from '../_shared/auth.ts';
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -127,7 +128,7 @@ async function binancePlaceOrder(params: {
 // Fire-and-forget external notification. The URL lives in security_settings and
 // is validated here (HTTPS, no private/localhost hosts) — the browser never
 // sees it. Failures are logged but never block the order flow.
-async function notifyWebhook(supabase: ReturnType<typeof createClient>, payload: Record<string, unknown>): Promise<void> {
+async function notifyWebhook(supabase: ReturnType<typeof createClient<any>>, payload: Record<string, unknown>): Promise<void> {
   try {
     const { data: settings } = await supabase
       .from('security_settings')
@@ -137,7 +138,7 @@ async function notifyWebhook(supabase: ReturnType<typeof createClient>, payload:
     if (!settings?.webhook_enabled || !settings.webhook_url) return;
     let url: URL;
     try {
-      url = new URL(settings.webhook_url);
+      url = new URL(String(settings.webhook_url));
     } catch {
       return;
     }
@@ -219,6 +220,8 @@ Deno.serve(async (req: Request) => {
   }
 
   try {
+    if (!(await requireAdmin(req))) return unauthorizedResponse(corsHeaders);
+
     const supabase = createClient(
       Deno.env.get('SUPABASE_URL')!,
       Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!
@@ -287,7 +290,7 @@ Deno.serve(async (req: Request) => {
     const stopPrice = Number(body.stop_price);
     const adminPin = String(body.admin_pin ?? '');
 
-    if (!platformId || !symbol || !Number.isFinite(quantity) || quantity <= 0) {
+    if (!platformId || !/^[A-Z0-9]{5,20}$/.test(symbol) || !Number.isFinite(quantity) || quantity <= 0) {
       return new Response(JSON.stringify({ error: 'بيانات الأمر غير مكتملة' }), {
         status: 400,
         headers: { ...corsHeaders, 'Content-Type': 'application/json' },
@@ -317,6 +320,13 @@ Deno.serve(async (req: Request) => {
         status: 500,
         headers: { ...corsHeaders, 'Content-Type': 'application/json' },
       });
+    }
+
+    if (!state.admin_pin_hash || !state.admin_pin_salt) {
+      return new Response(
+        JSON.stringify({ error: 'لم يُضبط رمز إداري بعد. أنشئه من قسم حساس أولًا.' }),
+        { status: 409, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+      );
     }
 
     if (state.admin_pin_locked_until && new Date(state.admin_pin_locked_until) > new Date()) {
