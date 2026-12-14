@@ -17,6 +17,20 @@ export function RisksSection() {
 
   const save = async () => {
     if (!limits) return;
+    const values = [
+      limits.max_order_size,
+      limits.max_exposure,
+      limits.max_daily_loss_pct,
+      limits.max_slippage_pct,
+      limits.max_orders_per_hour,
+      limits.circuit_breaker_threshold_pct,
+    ];
+    if (values.some((value) => !Number.isFinite(value) || value < 0)) {
+      return alert('أدخل حدود مخاطر رقمية غير سالبة.');
+    }
+    if (limits.max_exposure < limits.max_order_size) {
+      return alert('أقصى تعرض يجب أن يكون مساويًا لأقصى حجم صفقة أو أكبر منه.');
+    }
     setBusy(true);
     const { error } = await supabase
       .from('risk_limits')

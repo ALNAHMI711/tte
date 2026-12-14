@@ -27,8 +27,29 @@ function SecurityContent() {
 
   const save = async () => {
     if (!settings) return;
-    setBusy(true);
+    if (!Number.isFinite(settings.session_timeout_minutes) ||
+        settings.session_timeout_minutes < 5 || settings.session_timeout_minutes > 1440) {
+      return alert('مدة انتهاء الجلسة يجب أن تكون بين 5 و1440 دقيقة.');
+    }
     const ips = ipInput.split(',').map((s) => s.trim()).filter(Boolean);
+    const ipv4 = /^(25[0-5]|2[0-4]\d|1?\d?\d)(\.(25[0-5]|2[0-4]\d|1?\d?\d)){3}$/;
+    if (ips.some((ip) => !ipv4.test(ip))) {
+      return alert('أدخل عناوين IPv4 صحيحة مفصولة بفواصل، أو اترك القائمة فارغة.');
+    }
+    if (webhookUrl.trim()) {
+      try {
+        const parsed = new URL(webhookUrl.trim());
+        const host = parsed.hostname.toLowerCase();
+        const privateHost = /^(127\.|10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.|0\.)/.test(host) ||
+          host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal');
+        if (parsed.protocol !== 'https:' || privateHost) {
+          return alert('عنوان Webhook يجب أن يكون HTTPS عامًا وليس عنوانًا محليًا أو خاصًا.');
+        }
+      } catch {
+        return alert('عنوان Webhook غير صالح.');
+      }
+    }
+    setBusy(true);
     const { error } = await supabase
       .from('security_settings')
       .update({
@@ -46,7 +67,7 @@ function SecurityContent() {
     await logAudit(
       'security',
       webhookEnabled && webhookUrl.trim()
-        ? `تم تحديث إعدادات الأمان — إشعارات Webhook مُفعّلة إلى: ${webhookUrl.trim()}`
+        ? 'تم تحديث إعدادات الأمان — إشعارات Webhook مُفعّلة'
         : 'تم تحديث إعدادات الأمان',
       'critical'
     );

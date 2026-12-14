@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import type { Alert, AuditLog, SystemState } from './types';
+import type { Alert, AuditLog, MarketDataResponse, SystemState } from './types';
 import { supabase } from './supabase';
 
 export async function logAudit(
@@ -30,7 +30,7 @@ export function useSystemState() {
 
     supabase
       .from('system_state')
-      .select('*')
+      .select('id, mode, kill_switch, live_trading_enabled, updated_at')
       .eq('id', 1)
       .maybeSingle()
       .then(({ data }) => {
@@ -117,19 +117,43 @@ export function useRecentAudit(limit = 10) {
   return logs;
 }
 
+export async function fetchMarketData(
+  symbol?: string,
+  timeframe = '1h',
+  limit = 60,
+): Promise<MarketDataResponse> {
+  const { data: sessionData } = await supabase.auth.getSession();
+  const token = sessionData.session?.access_token;
+  if (!token) throw new Error('يلزم تسجيل الدخول لجلب بيانات السوق.');
+
+  const params = new URLSearchParams({ timeframe, limit: String(limit) });
+  if (symbol) params.set('symbol', symbol);
+  const response = await fetch(
+    `${import.meta.env.VITE_SUPABASE_URL}/functions/v1/market-data?${params}`,
+    {
+      method: symbol ? 'GET' : 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        apikey: import.meta.env.VITE_SUPABASE_ANON_KEY,
+      },
+    },
+  );
+  const body = await response.json().catch(() => null) as MarketDataResponse | null;
+  if (!response.ok || !body || body.error) {
+    throw new Error(body?.error ?? `تعذر جلب بيانات السوق (${response.status}).`);
+  }
+  return body;
+}
+
 // Background heartbeat: keeps price alerts, pending limit-order activation, and
-// the automatic circuit breaker working even when no section fetches live data.
-// market-data runs with verify_jwt=false, so an anonymous call is enough.
+// the automatic circuit breaker working while the authenticated console is open.
 export function useMarketHeartbeat(intervalMs = 60_000) {
   useEffect(() => {
-    let timer: number;
     const beat = () => {
-      fetch(`${import.meta.env.VITE_SUPABASE_URL}/functions/v1/market-data`, {
-        method: 'POST',
-      }).catch(() => {});
+      fetchMarketData().catch(() => {});
     };
     beat();
-    timer = window.setInterval(beat, intervalMs);
+    const timer = window.setInterval(beat, intervalMs);
     return () => window.clearInterval(timer);
   }, [intervalMs]);
 }

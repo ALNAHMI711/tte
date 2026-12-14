@@ -1,18 +1,18 @@
 import { useEffect, useState } from 'react';
 import { Rocket, AlertTriangle } from 'lucide-react';
 import { supabase } from '../lib/supabase';
-import type { Platform } from '../lib/types';
+import type { PlatformPublic } from '../lib/types';
 import { formatDateTime, logAudit, raiseAlert, useSystemState } from '../lib/helpers';
 import { SensitiveGate } from '../components/SensitiveGate';
 
 function LiveContent() {
   const state = useSystemState();
-  const [platforms, setPlatforms] = useState<Platform[]>([]);
+  const [platforms, setPlatforms] = useState<PlatformPublic[]>([]);
   const [confirmText, setConfirmText] = useState('');
   const [busy, setBusy] = useState(false);
 
   const load = () => {
-    supabase.from('platforms').select('*').then(({ data }) => data && setPlatforms(data as Platform[]));
+    supabase.from('platforms').select('id, name, api_key, environment, read_perm, trade_perm, withdraw_perm, connection_status, exchange, last_check_error, last_checked_at, created_at').then(({ data }) => data && setPlatforms(data as PlatformPublic[]));
   };
   useEffect(load, []);
 

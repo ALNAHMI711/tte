@@ -1,16 +1,16 @@
 import { useEffect, useState } from 'react';
 import { KeyRound, PlugZap, Trash2, Plus } from 'lucide-react';
 import { supabase } from '../lib/supabase';
-import type { Platform } from '../lib/types';
+import type { PlatformPublic } from '../lib/types';
 import { formatDateTime, logAudit } from '../lib/helpers';
-const STATUS_STYLE: Record<Platform['connection_status'], string> = {
+const STATUS_STYLE: Record<PlatformPublic['connection_status'], string> = {
   connected: 'bg-emerald-500/15 text-emerald-400',
   disconnected: 'bg-slate-500/15 text-slate-400',
   error: 'bg-red-500/15 text-red-400',
   testing: 'bg-amber-500/15 text-amber-400',
 };
 
-const STATUS_LABEL: Record<Platform['connection_status'], string> = {
+const STATUS_LABEL: Record<PlatformPublic['connection_status'], string> = {
   connected: 'متصل',
   disconnected: 'غير متصل',
   error: 'خطأ',
@@ -18,7 +18,7 @@ const STATUS_LABEL: Record<Platform['connection_status'], string> = {
 };
 
 export function PlatformsSection() {
-  const [platforms, setPlatforms] = useState<Platform[]>([]);
+  const [platforms, setPlatforms] = useState<PlatformPublic[]>([]);
   const [name, setName] = useState('');
   const [exchange, setExchange] = useState<'binance' | 'manual'>('binance');
   const [environment, setEnvironment] = useState<'testnet' | 'live'>('testnet');
@@ -28,8 +28,8 @@ export function PlatformsSection() {
   const [busy, setBusy] = useState(false);
 
   const load = () => {
-    supabase.from('platforms').select('*').order('created_at', { ascending: false }).then(({ data }) => {
-      if (data) setPlatforms(data as Platform[]);
+    supabase.from('platforms').select('id, name, api_key, environment, read_perm, trade_perm, withdraw_perm, connection_status, exchange, last_check_error, last_checked_at, created_at').order('created_at', { ascending: false }).then(({ data }) => {
+      if (data) setPlatforms(data as PlatformPublic[]);
     });
   };
 
@@ -37,6 +37,9 @@ export function PlatformsSection() {
 
   const addPlatform = async () => {
     if (!name.trim()) return;
+    if (Boolean(apiKey.trim()) !== Boolean(apiSecret.trim())) {
+      return alert('أدخل API Key وAPI Secret معًا، أو اتركهما فارغين للتسجيل اليدوي.');
+    }
     setBusy(true);
     const { error } = await supabase.from('platforms').insert({
       name: name.trim(),
@@ -54,17 +57,18 @@ export function PlatformsSection() {
     load();
   };
 
-  const removePlatform = async (p: Platform) => {
+  const removePlatform = async (p: PlatformPublic) => {
     if (!confirm(`حذف المنصة «${p.name}» نهائيًا؟`)) return;
     await supabase.from('platforms').delete().eq('id', p.id);
     await logAudit('platforms', `تم حذف منصة: ${p.name}`, 'warning');
     load();
   };
 
-  const testConnection = async (p: Platform) => {
+  const testConnection = async (p: PlatformPublic) => {
     try {
       const { data: sessionData } = await supabase.auth.getSession();
-      const token = sessionData?.session?.access_token ?? import.meta.env.VITE_SUPABASE_ANON_KEY;
+      const token = sessionData?.session?.access_token;
+      if (!token) throw new Error('انتهت جلسة الدخول. سجّل الدخول مرة أخرى.');
       const response = await fetch(`${import.meta.env.VITE_SUPABASE_URL}/functions/v1/platform-verify`, {
         method: 'POST',
         headers: {
@@ -83,7 +87,7 @@ export function PlatformsSection() {
     load();
   };
 
-  const togglePerm = async (p: Platform, field: 'read_perm' | 'trade_perm') => {
+  const togglePerm = async (p: PlatformPublic, field: 'read_perm' | 'trade_perm') => {
     await supabase.from('platforms').update({ [field]: !p[field] }).eq('id', p.id);
     await logAudit('platforms', `تغيير صلاحية ${field === 'read_perm' ? 'القراءة' : 'التداول'} للمنصة ${p.name}`, 'warning');
     load();

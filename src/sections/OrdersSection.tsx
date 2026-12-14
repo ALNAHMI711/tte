@@ -1,8 +1,9 @@
 import { useEffect, useState } from 'react';
 import { ClipboardList, Plus, Ban, RefreshCw, Rocket } from 'lucide-react';
 import { supabase } from '../lib/supabase';
-import type { Market, Order, PaperAccount, Platform } from '../lib/types';
-import { formatDateTime, formatNumber, logAudit, raiseAlert, useSystemState } from '../lib/helpers';
+import type { Market, Order, PaperAccount, PlatformPublic } from '../lib/types';
+import { fetchMarketData, formatDateTime, formatNumber, logAudit, raiseAlert, useSystemState } from '../lib/helpers';
+import { isValidSymbol, normalizeSymbol } from '../lib/trading';
 import { callAdminPin } from '../components/SensitiveGate';
 
 const STATUS_LABEL: Record<Order['status'], string> = {
@@ -36,7 +37,8 @@ async function placeLiveOrder(payload: {
   admin_pin: string;
 }): Promise<{ ok: boolean; pending?: boolean; message?: string; exchangeOrderId?: string; price?: number; error?: string }> {
   const { data: sessionData } = await supabase.auth.getSession();
-  const token = sessionData?.session?.access_token ?? import.meta.env.VITE_SUPABASE_ANON_KEY;
+  const token = sessionData?.session?.access_token;
+  if (!token) return { ok: false, error: 'انتهت جلسة الدخول. سجّل الدخول مرة أخرى.' };
   const response = await fetch(`${import.meta.env.VITE_SUPABASE_URL}/functions/v1/place-order`, {
     method: 'POST',
     headers: {
@@ -56,7 +58,7 @@ export function OrdersSection() {
   const state = useSystemState();
   const [orders, setOrders] = useState<Order[]>([]);
   const [markets, setMarkets] = useState<Market[]>([]);
-  const [livePlatforms, setLivePlatforms] = useState<Platform[]>([]);
+  const [livePlatforms, setLivePlatforms] = useState<PlatformPublic[]>([]);
   const [symbol, setSymbol] = useState('');
   const [side, setSide] = useState<'buy' | 'sell'>('buy');
   const [orderType, setOrderType] = useState<'market' | 'limit' | 'stop'>('market');
@@ -85,14 +87,14 @@ export function OrdersSection() {
     });
     supabase
       .from('platforms')
-      .select('*')
+      .select('id, name, api_key, environment, read_perm, trade_perm, withdraw_perm, connection_status, exchange, last_check_error, last_checked_at, created_at')
       .in('environment', ['live', 'testnet'])
       .eq('connection_status', 'connected')
       .eq('trade_perm', true)
       .then(({ data }) => {
         if (data) {
           // Prefer the testnet platform by default so the first execution is safe.
-          const sorted = [...(data as Platform[])].sort(
+          const sorted = [...(data as PlatformPublic[])].sort(
             (a, b) => (a.environment === 'testnet' ? 0 : 1) - (b.environment === 'testnet' ? 0 : 1)
           );
           setLivePlatforms(sorted);
@@ -109,41 +111,95 @@ export function OrdersSection() {
     (mode === 'live' && !(state?.mode === 'live' && state?.live_trading_enabled));
 
   const placePaperOrder = async () => {
-    if (!symbol || !quantity) return;
+    const normalizedSymbol = normalizeSymbol(symbol);
+    const qty = Number(quantity);
+    if (!isValidSymbol(normalizedSymbol)) return alert('اختر رمزًا صحيحًا مثل BTCUSDT.');
+    if (!Number.isFinite(qty) || qty <= 0) return alert('أدخل حجمًا أكبر من صفر.');
+    if (orderType === 'limit' && (!Number.isFinite(Number(limitPrice)) || Number(limitPrice) <= 0)) {
+      return alert('أمر Limit يتطلب سعرًا مستهدفًا صالحًا.');
+    }
+
     setBusy(true);
     try {
-      const qty = Number(quantity);
-      const { data: limits } = await supabase.from('risk_limits').select('*').eq('id', 1).maybeSingle();
+      const [{ data: limits }, { data: account }, { data: openRows }] = await Promise.all([
+        supabase.from('risk_limits').select('*').eq('id', 1).maybeSingle(),
+        supabase.from('paper_accounts').select('*').eq('id', 1).maybeSingle(),
+        supabase.from('paper_positions').select('quantity').eq('status', 'open'),
+      ]);
+      const acc = account as PaperAccount | null;
+      const openExposure = (openRows ?? []).reduce(
+        (total, row) => total + Number(row.quantity),
+        0,
+      );
+
       if (limits && qty > limits.max_order_size) {
-        await supabase.from('orders').insert({ symbol, side, quantity: qty, status: 'rejected', mode: 'paper' });
-        await raiseAlert('أمر مرفوض بمحرك المخاطر', `حجم الأمر ${qty}$ يتجاوز الحد الأقصى ${limits.max_order_size}$.`, 'warning');
+        await supabase.from('orders').insert({
+          symbol: normalizedSymbol,
+          side,
+          quantity: qty,
+          status: 'rejected',
+          mode: 'paper',
+          order_type: orderType,
+        });
+        await raiseAlert(
+          'أمر مرفوض بمحرك المخاطر',
+          `حجم الأمر ${qty}$ يتجاوز الحد الأقصى ${limits.max_order_size}$.`,
+          'warning',
+        );
         return alert(`مرفوض: الحجم يتجاوز الحد الأقصى (${limits.max_order_size}$).`);
       }
-      const { data: account } = await supabase.from('paper_accounts').select('*').eq('id', 1).maybeSingle();
-      const acc = account as PaperAccount | null;
+      if (limits && openExposure + qty > limits.max_exposure) {
+        return alert(`مرفوض: التعرض المفتوح بعد الأمر سيتجاوز الحد الأقصى (${limits.max_exposure}$).`);
+      }
       if (side === 'buy' && acc && qty > acc.balance) {
-        await supabase.from('orders').insert({ symbol, side, quantity: qty, status: 'rejected', mode: 'paper' });
+        await supabase.from('orders').insert({
+          symbol: normalizedSymbol,
+          side,
+          quantity: qty,
+          status: 'rejected',
+          mode: 'paper',
+          order_type: orderType,
+        });
         return alert('مرفوض: الرصيد غير كافٍ.');
       }
-      const price = orderType === 'limit' && limitPrice ? Number(limitPrice) : qty * (0.98 + Math.random() * 0.04);
+
+      const market = orderType === 'market'
+        ? await fetchMarketData(normalizedSymbol, '1h')
+        : null;
+      const price = orderType === 'limit' ? Number(limitPrice) : market?.price;
+      if (!price || price <= 0) {
+        throw new Error(`تعذر جلب السعر الحقيقي للرمز ${normalizedSymbol}.`);
+      }
+
       const { error } = await supabase.from('orders').insert({
-        symbol, side, quantity: qty, price, status: orderType === 'limit' ? 'pending' : 'filled', order_type: orderType, mode: 'paper',
+        symbol: normalizedSymbol,
+        side,
+        quantity: qty,
+        price,
+        status: orderType === 'limit' ? 'pending' : 'filled',
+        order_type: orderType,
+        mode: 'paper',
       });
       if (error) throw new Error(error.message);
-      if (acc) {
+
+      if (acc && orderType === 'market') {
         const delta = side === 'buy' ? -qty : qty;
         await supabase
           .from('paper_accounts')
           .update({ balance: acc.balance + delta, updated_at: new Date().toISOString() })
           .eq('id', 1);
       }
-      await logAudit('orders', `أمر ${side === 'buy' ? 'شراء' : 'بيع'} ${qty}$ على ${symbol} — منفّذ (Paper)`);
+      await logAudit(
+        'orders',
+        `أمر ${side === 'buy' ? 'شراء' : 'بيع'} ${qty}$ على ${normalizedSymbol} بسعر ${price} — ${orderType === 'limit' ? 'معلّق' : 'منفّذ'} (Paper)`,
+      );
       load();
+    } catch (error) {
+      alert(error instanceof Error ? error.message : 'تعذر إرسال الأمر التجريبي.');
     } finally {
       setBusy(false);
     }
   };
-
   const placeLiveOrderSafe = async () => {
     setLiveError(''); setLiveMessage('');
     if (!platformId || !symbol) {
@@ -205,7 +261,8 @@ export function OrdersSection() {
     setChecking(true);
     try {
       const { data: sessionData } = await supabase.auth.getSession();
-      const token = sessionData?.session?.access_token ?? import.meta.env.VITE_SUPABASE_ANON_KEY;
+      const token = sessionData?.session?.access_token;
+      if (!token) { setLiveError('انتهت جلسة الدخول. سجّل الدخول مرة أخرى.'); return; }
       const res = await fetch(`${import.meta.env.VITE_SUPABASE_URL}/functions/v1/place-order`, {
         method: 'POST',
         headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },

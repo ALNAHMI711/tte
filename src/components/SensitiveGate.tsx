@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import { ShieldCheck, Lock, KeyRound } from 'lucide-react';
 import { supabase } from '../lib/supabase';
 import { logAudit } from '../lib/helpers';
@@ -9,13 +9,14 @@ interface SensitiveGateProps {
 }
 
 export async function callAdminPin(payload: {
-  action: 'verify' | 'change';
+  action: 'status' | 'verify' | 'change' | 'setup';
   pin?: string;
   current_pin?: string;
   new_pin?: string;
-}): Promise<{ ok: boolean; error?: string }> {
+}): Promise<{ ok: boolean; error?: string; setupRequired?: boolean }> {
   const { data: sessionData } = await supabase.auth.getSession();
-  const token = sessionData?.session?.access_token ?? import.meta.env.VITE_SUPABASE_ANON_KEY;
+  const token = sessionData?.session?.access_token;
+  if (!token) return { ok: false, error: 'انتهت جلسة الدخول. سجّل الدخول مرة أخرى.' };
   const response = await fetch(`${import.meta.env.VITE_SUPABASE_URL}/functions/v1/admin-pin`, {
     method: 'POST',
     headers: {
@@ -26,7 +27,11 @@ export async function callAdminPin(payload: {
   });
   const body = await response.json().catch(() => ({}));
   if (!response.ok) {
-    return { ok: false, error: body.error ?? `فشل التحقق (${response.status})` };
+    return {
+      ok: false,
+      error: body.error ?? `فشل التحقق (${response.status})`,
+      setupRequired: body.setup_required === true,
+    };
   }
   return { ok: true };
 }
@@ -36,6 +41,16 @@ export function SensitiveGate({ children, sectionName }: SensitiveGateProps) {
   const [pin, setPin] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  const [setupRequired, setSetupRequired] = useState(false);
+  const [confirmPin, setConfirmPin] = useState('');
+
+  useEffect(() => {
+    callAdminPin({ action: 'status' })
+      .then((result) => {
+        if (result.setupRequired) setSetupRequired(true);
+      })
+      .catch(() => {});
+  }, []);
 
   if (unlocked) return <>{children}</>;
 
@@ -43,8 +58,32 @@ export function SensitiveGate({ children, sectionName }: SensitiveGateProps) {
     setBusy(true);
     setError('');
     try {
+      if (setupRequired) {
+        if (!/^\d{4,8}$/.test(pin)) {
+          setError('اختر رمزًا من 4 إلى 8 أرقام.');
+          return;
+        }
+        if (pin !== confirmPin) {
+          setError('الرمز الجديد وتأكيده غير متطابقين.');
+          return;
+        }
+        const setup = await callAdminPin({ action: 'setup', new_pin: pin });
+        if (!setup.ok) {
+          setError(setup.error ?? 'تعذر إنشاء رمز التحقق.');
+          return;
+        }
+        setUnlocked(true);
+        return;
+      }
+
       const result = await callAdminPin({ action: 'verify', pin });
       if (!result.ok) {
+        if (result.setupRequired) {
+          setSetupRequired(true);
+          setPin('');
+          setError('لا يوجد رمز إداري مضبوط بعد. أنشئ رمزًا جديدًا الآن.');
+          return;
+        }
         setError(result.error ?? 'رمز التحقق غير صحيح.');
         return;
       }
@@ -70,15 +109,26 @@ export function SensitiveGate({ children, sectionName }: SensitiveGateProps) {
           className="input text-center tracking-[0.5em] font-bold text-lg mb-3"
           type="password"
           inputMode="numeric"
-          placeholder="••••"
+          placeholder={setupRequired ? "رمز جديد" : "••••"}
           value={pin}
           onChange={(e) => setPin(e.target.value)}
           onKeyDown={(e) => e.key === 'Enter' && verify()}
         />
+        {setupRequired && (
+          <input
+            className="input text-center tracking-[0.5em] font-bold text-lg mb-3"
+            type="password"
+            inputMode="numeric"
+            placeholder="تأكيد الرمز"
+            value={confirmPin}
+            onChange={(e) => setConfirmPin(e.target.value)}
+            onKeyDown={(e) => e.key === 'Enter' && verify()}
+          />
+        )}
         {error && <p className="text-sm text-red-400 mb-3">{error}</p>}
         <button className="btn-primary w-full" onClick={verify} disabled={busy || !pin}>
           <ShieldCheck size={16} />
-          تحقق
+          {setupRequired ? 'إنشاء الرمز والدخول' : 'تحقق'}
         </button>
         <p className="text-[11px] text-slate-500 mt-4">
           بعد 5 محاولات فاشلة يُقفل التحقق مؤقتًا 5 دقائق.

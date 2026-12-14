@@ -24,6 +24,9 @@ export interface Platform {
   created_at: string;
 }
 
+/** Platform fields safe to return to the browser. The API secret is never selected. */
+export type PlatformPublic = Omit<Platform, 'api_secret'>;
+
 export interface Market {
   id: string;
   symbol: string;
@@ -104,6 +107,11 @@ export interface Strategy {
     win_rate?: number;
     profit_factor?: number;
     max_drawdown_pct?: number;
+    total_return_pct?: number;
+    final_equity?: number;
+    data_points?: number;
+    symbol?: string;
+    timeframe?: string;
   } | null;
   approved: boolean;
   auto_copy: boolean;
