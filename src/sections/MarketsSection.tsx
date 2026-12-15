@@ -18,6 +18,17 @@ import {
 } from '../lib/liveStream';
 import { mergeTape, summarizeDepth, summarizeTape } from '../lib/marketMicrostructure';
 import {
+  applyWatchOrder,
+  createLocalAlert,
+  evaluateLocalAlerts,
+  loadLocalAlerts,
+  loadWatchOrder,
+  moveWatchSymbol,
+  saveLocalAlerts,
+  saveWatchOrder,
+  type LocalPriceAlert,
+} from '../lib/localMarketPrefs';
+import {
   summarizeTimeframe,
   timeframeAlignment,
   type TimeframeSummary,
@@ -76,7 +87,8 @@ export function MarketsSection() {
   const tapeBufferRef = useRef<LiveTrade[]>([]);
   const lastMicroFlushAt = useRef(0);
   const [watchQuery, setWatchQuery] = useState('');
-  const [watchSort, setWatchSort] = useState<'recent' | 'change' | 'price' | 'name'>('recent');
+  const [watchSort, setWatchSort] = useState<'recent' | 'change' | 'price' | 'name' | 'custom'>('recent');
+  const [watchOrder, setWatchOrder] = useState<string[]>(() => loadWatchOrder(typeof window === 'undefined' ? null : window.localStorage));
   const [mtfRows, setMtfRows] = useState<TimeframeSummary[]>([]);
   const [mtfBusy, setMtfBusy] = useState(false);
   const [mtfError, setMtfError] = useState('');
@@ -86,6 +98,18 @@ export function MarketsSection() {
   const [alerts, setAlerts] = useState<PriceAlert[]>([]);
   const [alertCondition, setAlertCondition] = useState<'above' | 'below'>('above');
   const [alertPrice, setAlertPrice] = useState('');
+  // Browser-local alerts: fire from the public ticker stream while this
+  // page is open. Notifications only after an explicit permission click.
+  const [localAlerts, setLocalAlerts] = useState<LocalPriceAlert[]>(() => (
+    loadLocalAlerts(typeof window === 'undefined' ? null : window.localStorage)
+  ));
+  const [localAlertCondition, setLocalAlertCondition] = useState<'above' | 'below'>('above');
+  const [localAlertPrice, setLocalAlertPrice] = useState('');
+  const [localAlertNotice, setLocalAlertNotice] = useState('');
+  const [notifPermission, setNotifPermission] = useState<string>(() => (
+    typeof window !== 'undefined' && 'Notification' in window ? Notification.permission : 'unsupported'
+  ));
+  const lastPricesRef = useRef<Record<string, number>>({});
 
   const load = () => {
     supabase.from('markets').select('*').order('created_at', { ascending: false }).then(({ data }) => {
@@ -151,6 +175,36 @@ export function MarketsSection() {
     return () => clearInterval(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selected?.id, selected?.timeframe]);
+
+  // Evaluate browser-local alerts against live ticker prices (crossing
+  // semantics in localMarketPrefs). Previous prices live in a ref so
+  // evaluation does not re-render or write storage on every tick.
+  useEffect(() => {
+    const prices: Record<string, number> = {};
+    for (const [sym, ticker] of Object.entries(tickers)) prices[sym] = ticker.price;
+    if (Object.keys(prices).length === 0) return;
+    const forEval = localAlerts.map((a) => ({
+      ...a,
+      lastPrice: lastPricesRef.current[a.symbol] ?? a.lastPrice,
+    }));
+    const { alerts: next, triggered } = evaluateLocalAlerts(forEval, prices, Date.now());
+    lastPricesRef.current = { ...lastPricesRef.current, ...prices };
+    if (triggered.length === 0) return;
+    setLocalAlerts(next);
+    saveLocalAlerts(window.localStorage, next);
+    const text = triggered
+      .map((a) => `${a.symbol} ${a.condition === 'above' ? 'تجاوز' : 'نزل تحت'} ${a.targetPrice}`)
+      .join(' · ');
+    setLocalAlertNotice(`تحقق تنبيه محلي: ${text}`);
+    if ('Notification' in window && Notification.permission === 'granted') {
+      try {
+        new Notification('تنبيه سعر TTE', { body: text });
+      } catch {
+        // In-page notice above remains the fallback.
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tickers]);
 
   const watchedSymbols = markets.filter((m) => m.enabled).map((m) => m.symbol).join(',');
   useEffect(() => {
@@ -267,6 +321,53 @@ export function MarketsSection() {
     loadAlerts();
   };
 
+  const addLocalAlert = () => {
+    if (!selected) return;
+    const alert = createLocalAlert(
+      selected.symbol,
+      localAlertCondition,
+      Number(localAlertPrice),
+      tickers[selected.symbol]?.price ?? live?.price ?? null,
+      Date.now(),
+      `local-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+    );
+    if (!alert) {
+      setLocalAlertNotice('أدخل سعر تنبيه محلي صحيحًا أكبر من صفر.');
+      return;
+    }
+    const next = [alert, ...localAlerts].slice(0, 50);
+    setLocalAlerts(next);
+    saveLocalAlerts(window.localStorage, next);
+    setLocalAlertPrice('');
+    setLocalAlertNotice(`أُنشئ تنبيه هذا المتصفح على ${alert.symbol}. يعمل فقط والصفحة مفتوحة والبث متصل.`);
+  };
+
+  const removeLocalAlert = (id: string) => {
+    const next = localAlerts.filter((a) => a.id !== id);
+    setLocalAlerts(next);
+    saveLocalAlerts(window.localStorage, next);
+  };
+
+  const requestNotifications = async () => {
+    if (!('Notification' in window)) {
+      setNotifPermission('unsupported');
+      return;
+    }
+    try {
+      setNotifPermission(await Notification.requestPermission());
+    } catch {
+      setNotifPermission(Notification.permission);
+    }
+  };
+
+  const moveMarket = (symbolToMove: string, direction: -1 | 1) => {
+    const displayed = applyWatchOrder(markets, watchOrder).map((m) => m.symbol);
+    const next = moveWatchSymbol(displayed, symbolToMove, direction);
+    setWatchOrder(next);
+    saveWatchOrder(window.localStorage, next);
+    setWatchSort('custom');
+  };
+
   const candles = useMemo(() => {
     if (live?.klines && live.klines.length > 0) {
       return live.klines.map((k, i) => ({ ...k, id: `live-${i}` }));
@@ -345,7 +446,7 @@ export function MarketsSection() {
     ? summarizeDepth(liveDepth, 10)
     : null;
   const tapeSummary = summarizeTape(tape);
-  const visibleMarkets = markets
+  const visibleMarkets = (watchSort === 'custom' ? applyWatchOrder(markets, watchOrder) : markets)
     .filter((m) => m.symbol.includes(watchQuery.trim().toUpperCase()))
     .sort((a, b) => {
       if (watchSort === 'name') return a.symbol.localeCompare(b.symbol);
@@ -416,6 +517,7 @@ export function MarketsSection() {
                 <option value="change">تغير 24 ساعة</option>
                 <option value="price">السعر</option>
                 <option value="name">الاسم</option>
+                <option value="custom">ترتيبي المخصص</option>
               </select>
             </div>
           )}
@@ -461,6 +563,10 @@ export function MarketsSection() {
                     >
                       {m.enabled ? 'مُتابَع' : 'موقوف'}
                     </button>
+                    <span className="flex flex-col leading-none">
+                      <button type="button" className="text-slate-400 hover:text-slate-200 text-[10px] px-1" onClick={() => moveMarket(m.symbol, -1)} aria-label={`نقل ${m.symbol} لأعلى في ترتيبي`}>▲</button>
+                      <button type="button" className="text-slate-400 hover:text-slate-200 text-[10px] px-1" onClick={() => moveMarket(m.symbol, 1)} aria-label={`نقل ${m.symbol} لأسفل في ترتيبي`}>▼</button>
+                    </span>
                     <button type="button" className="text-red-400/70 hover:text-red-400 text-xs" onClick={() => removeMarket(m)} aria-label={`حذف متابعة ${m.symbol}`}>حذف</button>
                   </div>
                 </li>
@@ -498,6 +604,57 @@ export function MarketsSection() {
               </ul>
             )}
             <p className="text-[11px] text-slate-600 mt-2">تُفحص التنبيهات مقابل السعر الحقيقي عند كل تحديث للبيانات.</p>
+
+            <h4 className="font-bold text-sm mt-5 mb-2">تنبيهات هذا المتصفح</h4>
+            <p className="text-[11px] text-slate-500 mb-2">
+              محلية فقط، تعمل من البث اللحظي والصفحة مفتوحة، وتتحقق عند عبور السعر للهدف مرة واحدة.
+              لا تُرسل إلى Supabase.
+            </p>
+            {localAlertNotice && (
+              <p className="mb-2 rounded-xl border border-amber-600/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200" role="status">
+                {localAlertNotice}
+              </p>
+            )}
+            {selected && (
+              <div className="flex gap-2 mb-2">
+                <select aria-label="شرط التنبيه المحلي" className="input !w-auto text-xs" value={localAlertCondition} onChange={(e) => setLocalAlertCondition(e.target.value as 'above' | 'below')}>
+                  <option value="above">يعبُر فوق</option>
+                  <option value="below">يعبُر تحت</option>
+                </select>
+                <input aria-label="سعر التنبيه المحلي" className="input text-xs" type="number" min="0" step="any" placeholder="السعر" value={localAlertPrice} onChange={(e) => setLocalAlertPrice(e.target.value)} />
+                <button className="btn-ghost text-xs px-3" onClick={addLocalAlert} disabled={!localAlertPrice}>إنشاء</button>
+              </div>
+            )}
+            {localAlerts.length === 0 ? (
+              <p className="text-xs text-slate-500">لا تنبيهات محلية بعد.</p>
+            ) : (
+              <ul className="space-y-1.5">
+                {localAlerts.map((a) => (
+                  <li key={a.id} className="flex items-center justify-between text-xs bg-dark-800 rounded-lg px-2.5 py-1.5">
+                    <div className="flex items-center gap-1.5">
+                      {a.triggeredAt ? <Bell size={12} className="text-emerald-400" /> : <Bell size={12} className="text-sky-400" />}
+                      <span className="font-bold">{a.symbol}</span>
+                      <span className="text-slate-400">{a.condition === 'above' ? 'يعبُر فوق' : 'يعبُر تحت'} {a.targetPrice}</span>
+                      {a.triggeredAt && <span className="badge bg-emerald-500/15 text-emerald-400">تحقّق</span>}
+                    </div>
+                    <button type="button" className="text-red-400/70 hover:text-red-400" onClick={() => removeLocalAlert(a.id)} aria-label={`حذف التنبيه المحلي ${a.symbol}`}>×</button>
+                  </li>
+                ))}
+              </ul>
+            )}
+            <div className="mt-3">
+              {notifPermission === 'granted' ? (
+                <p className="text-[11px] text-emerald-400">إشعارات المتصفح مفعّلة للتنبيهات المحلية.</p>
+              ) : notifPermission === 'unsupported' ? (
+                <p className="text-[11px] text-slate-500">هذا المتصفح لا يدعم الإشعارات؛ ستظهر التنبيهات داخل الصفحة.</p>
+              ) : notifPermission === 'denied' ? (
+                <p className="text-[11px] text-slate-500">إشعارات المتصفح محظورة من إعدادات المتصفح؛ ستظهر التنبيهات داخل الصفحة.</p>
+              ) : (
+                <button type="button" className="btn-ghost text-xs" onClick={requestNotifications}>
+                  تفعيل إشعارات المتصفح للتنبيهات المحلية
+                </button>
+              )}
+            </div>
           </div>
         </div>
 
