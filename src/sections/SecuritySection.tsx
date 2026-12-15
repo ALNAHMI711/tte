@@ -1,5 +1,12 @@
-import { useEffect, useState } from 'react';
-import { Lock, Save } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { Download, Lock, Save, Upload } from 'lucide-react';
+import {
+  applyLocalSettingsBackup,
+  buildLocalSettingsBackup,
+  countLocalSettings,
+  parseLocalSettingsBackup,
+  MAX_BACKUP_CHARS,
+} from '../lib/localSettingsBackup';
 import { supabase } from '../lib/supabase';
 import type { SecuritySettings } from '../lib/types';
 import { logAudit } from '../lib/helpers';
@@ -12,6 +19,53 @@ function SecurityContent() {
   const [webhookEnabled, setWebhookEnabled] = useState(false);
   const [busy, setBusy] = useState(false);
   const [saved, setSaved] = useState(false);
+  const [backupMessage, setBackupMessage] = useState('');
+  const [backupError, setBackupError] = useState('');
+  const backupFileRef = useRef<HTMLInputElement>(null);
+
+  const exportLocalSettings = () => {
+    const backup = buildLocalSettingsBackup(window.localStorage, new Date().toISOString());
+    const counts = countLocalSettings(backup);
+    const blob = new Blob([JSON.stringify(backup, null, 2)], {
+      type: 'application/json;charset=utf-8',
+    });
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.download = 'tte-local-settings-backup.json';
+    anchor.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1_000);
+    setBackupError('');
+    setBackupMessage(
+      `صُدّرت الإعدادات المحلية: ${counts.alerts} تنبيه، ${counts.watchOrder} رمز مراقبة، ` +
+      `${counts.journalNotes} ملاحظة يوميات، ${counts.learningProgress} درس، ` +
+      `${counts.drawings} رسم على ${counts.drawingCharts} مخطط` +
+      `${counts.customStrategy ? '، واستراتيجية مخصصة' : ''}.`,
+    );
+  };
+
+  const importLocalSettings = async (file: File) => {
+    setBackupMessage('');
+    setBackupError('');
+    if (file.size > MAX_BACKUP_CHARS) {
+      setBackupError('ملف النسخة الاحتياطية أكبر من الحد المسموح (1MB تقريبًا).');
+      return;
+    }
+    const backup = parseLocalSettingsBackup(await file.text());
+    if (!backup) {
+      setBackupError('هذا الملف ليس نسخة إعدادات محلية صالحة من TTE (الإصدار 1).');
+      return;
+    }
+    const counts = countLocalSettings(backup);
+    const ok = confirm(
+      'استيراد هذه النسخة سيستبدل إعدادات هذا المتصفح المحلية الحالية ' +
+      `(تنبيهات ${counts.alerts}، مراقبة ${counts.watchOrder}، يوميات ${counts.journalNotes}، ` +
+      `تعلم ${counts.learningProgress}، رسوم ${counts.drawings}). متابعة؟`,
+    );
+    if (!ok) return;
+    applyLocalSettingsBackup(window.localStorage, backup);
+    setBackupMessage('استُوردت الإعدادات المحلية. حدّث الصفحة أو تنقّل بين الأقسام لرؤيتها مطبقة.');
+  };
 
   useEffect(() => {
     supabase.from('security_settings').select('*').eq('id', 1).maybeSingle().then(({ data }) => {
@@ -165,6 +219,46 @@ function SecurityContent() {
           </button>
           {saved && <span className="text-sm text-emerald-400" role="status">تم الحفظ بنجاح</span>}
         </div>
+      </div>
+
+      <div className="card">
+        <h3 className="font-bold mb-2">نسخة احتياطية للإعدادات المحلية</h3>
+        <p className="text-xs text-slate-500 mb-4">
+          تشمل فقط بيانات هذا المتصفح: تنبيهات الأسعار المحلية، ترتيب قائمة المراقبة،
+          ملاحظات يوميات Paper، تقدم التعلم، الاستراتيجية المخصصة، ورسوم المخططات.
+          لا تشمل حساب Supabase أو مفاتيح المنصات أو أي أسرار. الاستيراد يتحقق من كل
+          قسم ويتجاهل أي مفاتيح غريبة في الملف، ويستبدل الإعدادات المحلية الحالية.
+        </p>
+        <div className="flex flex-wrap gap-3">
+          <button type="button" className="btn-ghost" onClick={exportLocalSettings}>
+            <Download size={16} aria-hidden="true" /> تصدير الإعدادات المحلية
+          </button>
+          <button
+            type="button"
+            className="btn-ghost"
+            onClick={() => backupFileRef.current?.click()}
+          >
+            <Upload size={16} aria-hidden="true" /> استيراد نسخة احتياطية
+          </button>
+          <input
+            ref={backupFileRef}
+            type="file"
+            accept="application/json,.json"
+            className="hidden"
+            aria-label="اختيار ملف نسخة الإعدادات المحلية"
+            onChange={(e) => {
+              const file = e.target.files?.[0];
+              e.target.value = '';
+              if (file) void importLocalSettings(file);
+            }}
+          />
+        </div>
+        {backupMessage && (
+          <p className="rounded-xl border border-emerald-600/30 bg-emerald-500/10 px-3 py-2 text-sm text-emerald-300 mt-3" role="status">{backupMessage}</p>
+        )}
+        {backupError && (
+          <p className="rounded-xl border border-red-600/30 bg-red-500/10 px-3 py-2 text-sm text-red-300 mt-3" role="alert">{backupError}</p>
+        )}
       </div>
 
       <ChangeAdminPin />

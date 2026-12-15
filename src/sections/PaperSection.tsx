@@ -7,6 +7,7 @@ import { calculatePaperPnl, isValidSymbol, normalizeSymbol } from '../lib/tradin
 import { calculatePositionSize } from '../lib/strategyEngine';
 import { evaluatePaperRisk } from '../lib/riskGates';
 import { analyzePaperPositions } from '../lib/paperAnalytics';
+import { analyzePaperPortfolioRisk } from '../lib/paperPortfolioRisk';
 import {
   MAX_NOTE_LENGTH,
   loadJournalNotes,
@@ -282,6 +283,7 @@ export function PaperSection() {
     ? (closedPositions.filter((position) => position.pnl > 0).length / closedPositions.length) * 100
     : null;
   const analytics = analyzePaperPositions(positions, account?.starting_balance ?? 0);
+  const portfolioRisk = analyzePaperPortfolioRisk(positions, account?.equity ?? 0);
   const equityValues = analytics.equityCurve.map((point) => point.equity);
   const equityMin = equityValues.length ? Math.min(...equityValues) : 0;
   const equityMax = equityValues.length ? Math.max(...equityValues) : 1;
@@ -409,6 +411,82 @@ export function PaperSection() {
                 Long: {analytics.bySide.long.trades} صفقة ({formatNumber(analytics.bySide.long.totalPnl)} $) ·
                 Short: {analytics.bySide.short.trades} صفقة ({formatNumber(analytics.bySide.short.totalPnl)} $).
                 أداء تجريبي تاريخي، لا يضمن أي نتيجة مستقبلية.
+              </p>
+            </div>
+          </>
+        )}
+      </div>
+
+      <div className="card">
+        <h3 className="font-bold mb-2">مخاطر المحفظة التجريبية المفتوحة</h3>
+        {portfolioRisk.openPositions === 0 ? (
+          <p className="text-sm text-slate-500">لا صفقات مفتوحة. ستظهر هنا التعرض والتركيز والخسارة المخططة عند الوقوف بعد فتح أول صفقة.</p>
+        ) : (
+          <>
+            <div className="grid grid-cols-2 md:grid-cols-4 gap-3 text-center text-xs">
+              <div className="bg-dark-800 rounded-xl p-3">
+                <p className="text-slate-500 mb-1">التعرض الإجمالي</p>
+                <p className="font-bold">{formatNumber(portfolioRisk.grossExposure)} $ ({formatNumber(portfolioRisk.grossExposurePct)}%)</p>
+              </div>
+              <div className="bg-dark-800 rounded-xl p-3">
+                <p className="text-slate-500 mb-1">صافي الاتجاه (Long − Short)</p>
+                <p className="font-bold">{formatNumber(portfolioRisk.netExposure)} $ ({formatNumber(portfolioRisk.netExposurePct)}%)</p>
+              </div>
+              <div className="bg-dark-800 rounded-xl p-3">
+                <p className="text-slate-500 mb-1">أكبر تركيز</p>
+                <p className="font-bold">{portfolioRisk.largestSymbol} · {formatNumber(portfolioRisk.largestSharePct, 1)}%</p>
+              </div>
+              <div className="bg-dark-800 rounded-xl p-3">
+                <p className="text-slate-500 mb-1">مؤشر التركيز HHI / رموز فعّالة</p>
+                <p className="font-bold">{portfolioRisk.concentrationHhi ?? '—'} / {formatNumber(portfolioRisk.effectiveSymbols, 1)}</p>
+              </div>
+              <div className="bg-dark-800 rounded-xl p-3">
+                <p className="text-slate-500 mb-1">خسارة مخططة عند كل الوقوف</p>
+                <p className="font-bold text-red-400">{formatNumber(portfolioRisk.plannedLossAtStops)} $ ({formatNumber(portfolioRisk.plannedLossPct)}%)</p>
+              </div>
+              <div className="bg-dark-800 rounded-xl p-3">
+                <p className="text-slate-500 mb-1">ربح مخطط عند كل الأهداف</p>
+                <p className="font-bold text-emerald-400">{formatNumber(portfolioRisk.plannedGainAtTargets)} $</p>
+              </div>
+              <div className="bg-dark-800 rounded-xl p-3">
+                <p className="text-slate-500 mb-1">عائد/مخاطرة إجمالي مخطط</p>
+                <p className="font-bold">{formatNumber(portfolioRisk.aggregateRewardRisk)}</p>
+              </div>
+              <div className="bg-dark-800 rounded-xl p-3">
+                <p className="text-slate-500 mb-1">تغطية وقف الخسارة</p>
+                <p className="font-bold">{portfolioRisk.positionsWithStop} من {portfolioRisk.openPositions} صفقة</p>
+              </div>
+            </div>
+            {portfolioRisk.warnings.length > 0 && (
+              <ul className="mt-3 space-y-1 text-xs text-amber-300" role="alert">
+                {portfolioRisk.warnings.map((warning) => <li key={warning}>⚠ {warning}</li>)}
+              </ul>
+            )}
+            <div className="mt-4 overflow-x-auto">
+              <table className="w-full text-xs text-center">
+                <thead>
+                  <tr className="text-slate-500">
+                    <th className="p-1 text-right">الرمز</th><th className="p-1">صفقات</th>
+                    <th className="p-1">التعرض</th><th className="p-1">الحصة %</th>
+                    <th className="p-1">Long / Short</th><th className="p-1">غير محقق</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {portfolioRisk.bySymbol.map((row) => (
+                    <tr key={row.symbol} className="border-t border-dark-700">
+                      <td className="p-1 text-right font-bold">{row.symbol}</td>
+                      <td className="p-1">{row.positions}</td>
+                      <td className="p-1">{formatNumber(row.exposure)} $</td>
+                      <td className="p-1">{formatNumber(row.sharePct, 1)}</td>
+                      <td className="p-1">{formatNumber(row.longExposure)} / {formatNumber(row.shortExposure)} $</td>
+                      <td className={`p-1 font-bold ${row.unrealizedPnl >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>{formatNumber(row.unrealizedPnl)} $</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+              <p className="text-[11px] text-slate-600 mt-2">
+                الخسارة/الربح المخططان محسوبان من سعر الدخول إلى الوقف/الهدف المسجلين قبل الرسوم والانزلاق،
+                ولا يشملان الصفقات بلا وقف أو هدف. وصف للوضع الحالي فقط، لا توصية ولا ضمان.
               </p>
             </div>
           </>
