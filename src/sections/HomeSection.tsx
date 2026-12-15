@@ -4,6 +4,7 @@ import { supabase } from '../lib/supabase';
 import type { PaperAccount, RiskLimits } from '../lib/types';
 import { MODE_COLORS, MODE_LABELS, formatDateTime, formatNumber, logAudit, useSystemState } from '../lib/helpers';
 import { useRecentAudit } from '../lib/helpers';
+import { formatSessionWait, marketSessionStatuses } from '../lib/marketSessions';
 
 const MODE_FLOW: Record<string, { next: 'paper' | 'ready'; label: string }> = {
   emergency: { next: 'paper', label: 'إلغاء الإيقاف والعودة إلى Paper' },
@@ -18,6 +19,12 @@ export function HomeSection() {
   const [account, setAccount] = useState<PaperAccount | null>(null);
   const [limits, setLimits] = useState<RiskLimits | null>(null);
   const [busy, setBusy] = useState(false);
+  const [now, setNow] = useState(() => new Date());
+
+  useEffect(() => {
+    const timer = setInterval(() => setNow(new Date()), 60_000);
+    return () => clearInterval(timer);
+  }, []);
 
   useEffect(() => {
     supabase.from('paper_accounts').select('*').eq('id', 1).maybeSingle().then(({ data }) => data && setAccount(data as PaperAccount));
@@ -105,6 +112,28 @@ export function HomeSection() {
         </div>
         <p className="text-xs text-slate-500 mt-3">
           الانتقال إلى «تداول حقيقي» يتم حصريًا من قسم Live Trading بعد تفعيل صريح وإعادة تحقق.
+        </p>
+      </div>
+
+      <div className="card">
+        <h3 className="font-bold mb-3">جلسات الأسواق العالمية (وصفي)</h3>
+        <div className="grid grid-cols-2 md:grid-cols-4 gap-3 text-center text-xs">
+          {marketSessionStatuses(now).map((session) => (
+            <div key={session.id} className="bg-dark-800 rounded-xl p-3">
+              <p className="font-bold text-sm">{session.labelAr}</p>
+              <p className="text-slate-500 mt-1" dir="ltr">{session.localTime}</p>
+              <p className={`mt-1 font-bold ${session.open ? 'text-emerald-400' : 'text-slate-400'}`}>
+                {session.open ? 'مفتوحة' : 'مغلقة'}
+              </p>
+              <p className="text-slate-500 mt-1">
+                {session.open ? 'تغلق بعد ' : 'تفتح بعد '}{formatSessionWait(session.minutesToChange)}
+              </p>
+            </div>
+          ))}
+        </div>
+        <p className="text-[11px] text-slate-600 mt-3">
+          ساعات أسواق الأسهم التقليدية بتوقيت كل مدينة مع مراعاة التوقيت الصيفي، ودون حساب العطلات الرسمية.
+          العملات الرقمية تتداول على مدار الساعة؛ هذه الساعة للسياق فقط وليست إشارة تداول.
         </p>
       </div>
 
