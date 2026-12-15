@@ -17,6 +17,8 @@ import {
   type SweepRow,
   type WalkForwardResult,
 } from '../lib/backtestAnalytics';
+import { CustomStrategyBuilder } from '../components/CustomStrategyBuilder';
+import { describeRules, type CustomStrategyConfig } from '../lib/customStrategy';
 
 const STATUS_LABEL: Record<Strategy['status'], string> = {
   draft: 'مسودة',
@@ -275,6 +277,17 @@ export function StrategiesSection() {
     }
   };
 
+  const applyCustom = (config: CustomStrategyConfig) => {
+    setName(config.name);
+    setEntryRules(describeRules(config.entryRules, config.entryLogic));
+    setExitRules(describeRules(config.exitRules, config.exitLogic));
+    setStopLoss(String(config.stopLossPct));
+    setTakeProfit(String(config.takeProfitPct));
+    setTrailingStop(String(config.trailingStopPct));
+    setMessage(`مُلئ نموذج الاستراتيجية بقواعد «${config.name}». راجعها ثم أضفها كمسودة إن أردت حفظها في قاعدة البيانات.`);
+    setErrorMessage('');
+  };
+
   const advance = async (s: Strategy) => {
     const next = NEXT_STATUS[s.status];
     if (!next) return;
@@ -488,6 +501,14 @@ export function StrategiesSection() {
           </div>
         )}
       </div>
+
+      <CustomStrategyBuilder
+        symbol={backtestSymbol}
+        timeframe={backtestTimeframe}
+        feePct={Number(feePct) || 0}
+        slippagePct={Number(slippagePct) || 0}
+        onApply={applyCustom}
+      />
 
       <div className="space-y-4">
         {strategies.map((s) => (

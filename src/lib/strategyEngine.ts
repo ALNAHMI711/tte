@@ -127,7 +127,7 @@ export interface BacktestTrade {
 }
 
 export interface StrategyBacktestResult {
-  strategy_kind: StrategyKind;
+  strategy_kind: StrategyKind | 'custom';
   total_trades: number;
   win_rate: number;
   profit_factor: number;
@@ -249,23 +249,51 @@ export function strategySignals(
  * at a candle close and filled at that close plus configured slippage/fees;
  * stop checks also use closes, so intra-candle wick behavior is not invented.
  */
+export interface SignalBacktestOptions {
+  stopLossPct?: number | null;
+  takeProfitPct?: number | null;
+  trailingStopPct?: number | null;
+  feePct?: number;
+  slippagePct?: number;
+  periodsPerYear?: number;
+}
+
 export function runStrategyBacktest(
   inputCandles: CandleLike[],
   options: StrategyBacktestOptions,
 ): StrategyBacktestResult {
-  const candles = inputCandles.filter((candle) => (
-    [candle.open, candle.high, candle.low, candle.close].every(Number.isFinite) &&
-    candle.close > 0 && candle.high >= candle.low
-  ));
   const preset = STRATEGY_PRESETS.find((item) => item.kind === options.kind);
   const fastPeriod = Math.max(2, Math.round(options.fastPeriod ?? preset?.fastPeriod ?? 20));
   const slowPeriod = Math.max(2, Math.round(options.slowPeriod ?? preset?.slowPeriod ?? 50));
+  const candles = validCandles(inputCandles);
+  const { entries, exits } = strategySignals(candles, options.kind, fastPeriod, slowPeriod);
+  return runBacktestWithSignals(candles, entries, exits, options, options.kind);
+}
+
+function validCandles(inputCandles: CandleLike[]): CandleLike[] {
+  return inputCandles.filter((candle) => (
+    [candle.open, candle.high, candle.low, candle.close].every(Number.isFinite) &&
+    candle.close > 0 && candle.high >= candle.low
+  ));
+}
+
+/**
+ * Shared long-only backtest core for preset and custom rule strategies.
+ * Entries/exits are boolean series aligned with the (closed) candles.
+ */
+export function runBacktestWithSignals(
+  inputCandles: CandleLike[],
+  entries: boolean[],
+  exits: boolean[],
+  options: SignalBacktestOptions,
+  kind: StrategyKind | 'custom' = 'custom',
+): StrategyBacktestResult {
+  const candles = validCandles(inputCandles);
   const feeRate = Math.max(0, options.feePct ?? 0.1) / 100;
   const slippageRate = Math.max(0, options.slippagePct ?? 0.02) / 100;
   const stopLossRate = options.stopLossPct == null ? null : Math.abs(options.stopLossPct) / 100;
   const takeProfitRate = options.takeProfitPct == null ? null : Math.abs(options.takeProfitPct) / 100;
   const trailingRate = options.trailingStopPct == null ? null : Math.abs(options.trailingStopPct) / 100;
-  const { entries, exits } = strategySignals(candles, options.kind, fastPeriod, slowPeriod);
 
   let equity = 1;
   let peak = 1;
@@ -356,7 +384,7 @@ export function runStrategyBacktest(
   }
 
   return {
-    strategy_kind: options.kind,
+    strategy_kind: kind,
     total_trades: trades.length,
     win_rate: trades.length ? Math.round((wins.length / trades.length) * 100) : 0,
     profit_factor: grossLoss > 0
