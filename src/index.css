@@ -32,3 +32,61 @@ body {
     @apply inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-xs font-bold;
   }
 }
+
+
+:focus-visible {
+  outline: 2px solid rgb(52 211 153);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    scroll-behavior: auto !important;
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+  }
+}
+
+html {
+  scroll-behavior: smooth;
+}
+
+body {
+  min-height: 100dvh;
+  overflow-x: hidden;
+}
+
+button, input, select, textarea {
+  font: inherit;
+}
+
+button {
+  min-height: 2.5rem;
+  touch-action: manipulation;
+}
+
+table {
+  border-collapse: collapse;
+}
+
+::selection {
+  background: rgb(16 185 129 / 0.35);
+}
+
+@media (max-width: 767px) {
+  .card {
+    border-radius: 1rem;
+    padding: 1rem;
+  }
+
+  .input {
+    /* Prevents iOS Safari from auto-zooming focused form controls. */
+    font-size: 1rem;
+    min-height: 2.75rem;
+  }
+
+  .btn, .btn-primary, .btn-danger, .btn-ghost {
+    min-height: 2.75rem;
+  }
+}

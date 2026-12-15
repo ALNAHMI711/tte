@@ -1,9 +1,19 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Plus, RefreshCw, TrendingUp, TrendingDown, Bell, BellOff } from 'lucide-react';
 import { supabase } from '../lib/supabase';
 import type { Market, MarketDataResponse, OrderBookLevel, PriceAlert } from '../lib/types';
-import { fetchMarketData, formatNumber, logAudit } from '../lib/helpers';
+import { fetchMarketData, formatDateTime, formatNumber, logAudit } from '../lib/helpers';
 import { isValidSymbol, normalizeSymbol } from '../lib/trading';
+import { CandleChart } from '../components/CandleChart';
+import {
+  atrSeries,
+  detectCandlePattern,
+  emaSeries,
+  lastValue,
+  stochasticSeries,
+  summarizeCandles,
+  vwapSeries,
+} from '../lib/indicators';
 
 const TIMEFRAMES = ['5m', '15m', '1h', '4h', '1d'];
 
@@ -15,6 +25,9 @@ export function MarketsSection() {
   const [busy, setBusy] = useState(false);
   const [live, setLive] = useState<MarketDataResponse | null>(null);
   const [liveBusy, setLiveBusy] = useState(false);
+  const [liveError, setLiveError] = useState('');
+  const [liveUpdatedAt, setLiveUpdatedAt] = useState<string | null>(null);
+  const liveRequestInFlight = useRef(false);
 
   // Price alerts
   const [alerts, setAlerts] = useState<PriceAlert[]>([]);
@@ -38,13 +51,20 @@ export function MarketsSection() {
 
   const refreshLive = async (sym?: string, tf?: string) => {
     const target = sym ?? selected?.symbol;
-    if (!target) return;
+    if (!target || liveRequestInFlight.current) return;
+    liveRequestInFlight.current = true;
     setLiveBusy(true);
     try {
-      setLive(await fetchMarketData(target, tf ?? selected?.timeframe ?? '1h'));
-    } catch {
-      setLive(null);
+      const next = await fetchMarketData(target, tf ?? selected?.timeframe ?? '1h');
+      setLive(next);
+      setLiveError('');
+      setLiveUpdatedAt(new Date().toISOString());
+    } catch (error) {
+      // Keep the last successful snapshot visible, clearly marked as stale,
+      // instead of blanking the chart on a transient network failure.
+      setLiveError(error instanceof Error ? error.message : 'تعذر تحديث بيانات السوق.');
     } finally {
+      liveRequestInFlight.current = false;
       setLiveBusy(false);
     }
   };
@@ -52,6 +72,10 @@ export function MarketsSection() {
   useEffect(load, []);
   useEffect(loadAlerts, []);
   useEffect(() => {
+    // Never present one symbol's snapshot as another symbol's stale data.
+    setLive(null);
+    setLiveError('');
+    setLiveUpdatedAt(null);
     if (selected) refreshLive(selected.symbol, selected.timeframe);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selected?.id, selected?.timeframe]);
@@ -60,7 +84,9 @@ export function MarketsSection() {
   useEffect(() => {
     if (!selected) return;
     const timer = setInterval(() => {
-      refreshLive(selected.symbol, selected.timeframe);
+      if (document.visibilityState === 'visible') {
+        refreshLive(selected.symbol, selected.timeframe);
+      }
     }, 30_000);
     return () => clearInterval(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -123,9 +149,22 @@ export function MarketsSection() {
 
   const maxHigh = Math.max(...candles.map((c) => c.high), 1);
   const minLow = Math.min(...candles.map((c) => c.low), Infinity);
-  const range = maxHigh - minLow || 1;
   const ind = live?.indicators;
   const book = live?.order_book;
+  const candleSummary = useMemo(() => summarizeCandles(candles), [candles]);
+  const candlePattern = useMemo(() => detectCandlePattern(candles), [candles]);
+  const localIndicators = useMemo(() => {
+    const closes = candles.map((candle) => candle.close);
+    const stochastic = stochasticSeries(candles);
+    return {
+      ema9: lastValue(emaSeries(closes, 9)),
+      ema21: lastValue(emaSeries(closes, 21)),
+      atr14: lastValue(atrSeries(candles, 14)),
+      vwap: lastValue(vwapSeries(candles)),
+      stochasticK: lastValue(stochastic.k),
+      stochasticD: lastValue(stochastic.d),
+    };
+  }, [candles]);
 
   const renderBookSide = (levels: OrderBookLevel[], isBid: boolean) => {
     const maxQty = Math.max(...levels.map((l) => l.quantity), 0.000001);
@@ -151,12 +190,12 @@ export function MarketsSection() {
         <h3 className="font-bold mb-4 flex items-center gap-2"><Plus size={18} /> متابعة رمز جديد</h3>
         <div className="flex flex-wrap gap-3 items-end">
           <div className="flex-1 min-w-40">
-            <label className="label">الرمز / الزوج</label>
-            <input className="input" placeholder="مثال: BTCUSDT" value={symbol} onChange={(e) => setSymbol(e.target.value)} />
+            <label className="label" htmlFor="market-symbol">الرمز / الزوج</label>
+            <input id="market-symbol" className="input" placeholder="مثال: BTCUSDT" dir="ltr" autoCapitalize="characters" autoComplete="off" value={symbol} onChange={(e) => setSymbol(e.target.value.toUpperCase())} />
           </div>
           <div>
-            <label className="label">الإطار الزمني</label>
-            <select className="input" value={timeframe} onChange={(e) => setTimeframe(e.target.value)}>
+            <label className="label" htmlFor="market-timeframe">الإطار الزمني</label>
+            <select id="market-timeframe" className="input" value={timeframe} onChange={(e) => setTimeframe(e.target.value)}>
               {TIMEFRAMES.map((tf) => <option key={tf} value={tf}>{tf}</option>)}
             </select>
           </div>
@@ -174,23 +213,31 @@ export function MarketsSection() {
               {markets.map((m) => (
                 <li
                   key={m.id}
-                  className={`flex items-center justify-between rounded-xl px-3 py-2 cursor-pointer border transition-colors ${
+                  className={`flex items-center justify-between rounded-xl px-3 py-2 border transition-colors ${
                     selected?.id === m.id ? 'bg-dark-700 border-emerald-500/40' : 'bg-dark-800 border-dark-600 hover:border-dark-600/80'
                   }`}
-                  onClick={() => setSelected(m)}
                 >
-                  <div>
-                    <p className="font-bold text-sm">{m.symbol}</p>
-                    <p className="text-[11px] text-slate-500">{m.timeframe}</p>
-                  </div>
+                  <button
+                    type="button"
+                    className="flex-1 text-right"
+                    onClick={() => setSelected(m)}
+                    aria-current={selected?.id === m.id ? 'true' : undefined}
+                    aria-label={`عرض ${m.symbol} على إطار ${m.timeframe}`}
+                  >
+                    <span className="block font-bold text-sm">{m.symbol}</span>
+                    <span className="block text-[11px] text-slate-500">{m.timeframe}</span>
+                  </button>
                   <div className="flex items-center gap-2">
                     <button
+                      type="button"
                       className={`badge ${m.enabled ? 'bg-emerald-500/15 text-emerald-400' : 'bg-slate-600/30 text-slate-400'}`}
-                      onClick={(e) => { e.stopPropagation(); toggleEnabled(m); }}
+                      onClick={() => toggleEnabled(m)}
+                      aria-pressed={m.enabled}
+                      aria-label={`${m.enabled ? 'إيقاف' : 'تفعيل'} متابعة ${m.symbol}`}
                     >
                       {m.enabled ? 'مُتابَع' : 'موقوف'}
                     </button>
-                    <button className="text-red-400/70 hover:text-red-400 text-xs" onClick={(e) => { e.stopPropagation(); removeMarket(m); }}>حذف</button>
+                    <button type="button" className="text-red-400/70 hover:text-red-400 text-xs" onClick={() => removeMarket(m)} aria-label={`حذف متابعة ${m.symbol}`}>حذف</button>
                   </div>
                 </li>
               ))}
@@ -201,11 +248,11 @@ export function MarketsSection() {
             <h4 className="font-bold text-sm mb-3 flex items-center gap-2"><Bell size={14} className="text-amber-400" /> تنبيهات الأسعار</h4>
             {selected && (
               <div className="flex gap-2 mb-2">
-                <select className="input !w-auto text-xs" value={alertCondition} onChange={(e) => setAlertCondition(e.target.value as 'above' | 'below')}>
+                <select aria-label="شرط تنبيه السعر" className="input !w-auto text-xs" value={alertCondition} onChange={(e) => setAlertCondition(e.target.value as 'above' | 'below')}>
                   <option value="above">فوق</option>
                   <option value="below">تحت</option>
                 </select>
-                <input className="input text-xs" type="number" placeholder="السعر" value={alertPrice} onChange={(e) => setAlertPrice(e.target.value)} />
+                <input aria-label="سعر التنبيه" className="input text-xs" type="number" min="0" step="any" placeholder="السعر" value={alertPrice} onChange={(e) => setAlertPrice(e.target.value)} />
                 <button className="btn-primary text-xs px-3" onClick={addAlert} disabled={!alertPrice}>تأكيد</button>
               </div>
             )}
@@ -221,7 +268,7 @@ export function MarketsSection() {
                       <span className="text-slate-400">{a.condition === 'above' ? 'فوق' : 'تحت'} {a.target_price}</span>
                       {!a.active && a.triggered_at && <span className="badge bg-emerald-500/15 text-emerald-400">تحقّق</span>}
                     </div>
-                    <button className="text-red-400/70 hover:text-red-400" onClick={() => removeAlert(a)}>×</button>
+                    <button type="button" className="text-red-400/70 hover:text-red-400" onClick={() => removeAlert(a)} aria-label={`حذف تنبيه ${a.symbol}`}>×</button>
                   </li>
                 ))}
               </ul>
@@ -247,29 +294,48 @@ export function MarketsSection() {
                   {formatNumber(price, price !== null && price < 10 ? 4 : 2)} $
                 </div>
               </div>
+              {liveError && (
+                <p className="mb-3 rounded-xl border border-amber-600/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-300" role="alert">
+                  تعذر التحديث الآن: {liveError}
+                  {liveUpdatedAt ? ` — المعروض آخر بيانات ناجحة بتاريخ ${formatDateTime(liveUpdatedAt)}.` : ''}
+                </p>
+              )}
+              {!liveError && liveUpdatedAt && (
+                <p className="mb-3 text-[11px] text-slate-500">آخر تحديث ناجح: {formatDateTime(liveUpdatedAt)}</p>
+              )}
               {candles.length === 0 ? (
                 <div className="h-48 flex items-center justify-center text-sm text-slate-500">
                   {liveBusy ? 'جارٍ جلب البيانات…' : 'تعذر جلب بيانات السوق الحقيقية. تأكد من اتصال الإنترنت أو أعد المحاولة.'}
                 </div>
               ) : (
-                <div className="flex items-end gap-1 h-48">
-                  {candles.map((c) => {
-                    const top = ((maxHigh - c.high) / range) * 100;
-                    const height = Math.max(((c.high - c.low) / range) * 100, 2);
-                    const bodyTop = ((maxHigh - Math.max(c.open, c.close)) / range) * 100;
-                    const bodyHeight = Math.max((Math.abs(c.close - c.open) / range) * 100, 1.5);
-                    const green = c.close >= c.open;
-                    return (
-                      <div key={c.id} className="relative flex-1 h-full min-w-[3px]" title={`O:${formatNumber(c.open)} C:${formatNumber(c.close)}`}>
-                        <div className="absolute inset-x-[45%] bg-slate-500" style={{ top: `${top}%`, height: `${height}%` }} />
-                        <div
-                          className={`absolute inset-x-0 rounded-[1px] ${green ? 'bg-emerald-500' : 'bg-red-500'}`}
-                          style={{ top: `${bodyTop}%`, height: `${bodyHeight}%` }}
-                        />
-                      </div>
-                    );
-                  })}
-                </div>
+                <CandleChart candles={candles} symbol={selected.symbol} timeframe={selected.timeframe} />
+              )}
+              {candles.length > 0 && (
+                <details className="mt-4 text-xs">
+                  <summary className="cursor-pointer font-semibold text-slate-300">جدول آخر 10 شموع (بديل نصي للرسم)</summary>
+                  <div className="mt-2 overflow-x-auto">
+                    <table className="w-full text-center">
+                      <thead>
+                        <tr className="text-slate-500">
+                          <th className="p-1">الوقت</th><th className="p-1">افتتاح</th><th className="p-1">أعلى</th>
+                          <th className="p-1">أدنى</th><th className="p-1">إغلاق</th><th className="p-1">حجم</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {candles.slice(-10).map((c) => (
+                          <tr key={`table-${c.id}`} className="border-t border-dark-700">
+                            <td className="p-1">{formatDateTime(c.opened_at)}</td>
+                            <td className="p-1">{formatNumber(c.open)}</td>
+                            <td className="p-1">{formatNumber(c.high)}</td>
+                            <td className="p-1">{formatNumber(c.low)}</td>
+                            <td className="p-1">{formatNumber(c.close)}</td>
+                            <td className="p-1">{formatNumber(c.volume, 0)}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </details>
               )}
               <div className="grid grid-cols-4 gap-3 mt-4 text-center text-xs">
                 <div><p className="text-slate-500">افتتاح</p><p className="font-bold">{formatNumber(firstCandle?.open)}</p></div>
@@ -302,6 +368,46 @@ export function MarketsSection() {
                     <p className="font-bold">{formatNumber(ind?.bollinger?.upper ?? null, 2)} / {formatNumber(ind?.bollinger?.lower ?? null, 2)}</p>
                   </div>
                 </div>
+              </div>
+
+              <div className="mt-5 pt-4 border-t border-dark-700">
+                <h4 className="label">تحليل الشموع المحلي (محسوب من الشموع المعروضة)</h4>
+                <div className="grid grid-cols-2 md:grid-cols-4 gap-3 text-center text-xs">
+                  <div className="bg-dark-800 rounded-xl p-3">
+                    <p className="text-slate-500 mb-1">الاتجاه EMA 9/21</p>
+                    <p className="font-bold">{candleSummary.trend}</p>
+                    <p className="text-slate-500 mt-1">{formatNumber(localIndicators.ema9)} / {formatNumber(localIndicators.ema21)}</p>
+                  </div>
+                  <div className="bg-dark-800 rounded-xl p-3">
+                    <p className="text-slate-500 mb-1">ATR 14 / التقلب</p>
+                    <p className="font-bold">{formatNumber(localIndicators.atr14, 4)}</p>
+                    <p className="text-slate-500 mt-1">{formatNumber(candleSummary.volatilityPct, 3)}% لكل شمعة</p>
+                  </div>
+                  <div className="bg-dark-800 rounded-xl p-3">
+                    <p className="text-slate-500 mb-1">VWAP / Stochastic</p>
+                    <p className="font-bold">{formatNumber(localIndicators.vwap)}</p>
+                    <p className="text-slate-500 mt-1">K {formatNumber(localIndicators.stochasticK, 1)} · D {formatNumber(localIndicators.stochasticD, 1)}</p>
+                  </div>
+                  <div className="bg-dark-800 rounded-xl p-3">
+                    <p className="text-slate-500 mb-1">حجم آخر شمعة</p>
+                    <p className="font-bold">{formatNumber(candleSummary.volumeRatio, 2)}× المتوسط</p>
+                    <p className="text-slate-500 mt-1">تغير النطاق {formatNumber(candleSummary.changePct, 2)}%</p>
+                  </div>
+                  <div className="bg-dark-800 rounded-xl p-3">
+                    <p className="text-slate-500 mb-1">دعم آخر 50 شمعة</p>
+                    <p className="font-bold text-emerald-400">{formatNumber(candleSummary.support)}</p>
+                  </div>
+                  <div className="bg-dark-800 rounded-xl p-3">
+                    <p className="text-slate-500 mb-1">مقاومة آخر 50 شمعة</p>
+                    <p className="font-bold text-red-400">{formatNumber(candleSummary.resistance)}</p>
+                  </div>
+                  <div className="bg-dark-800 rounded-xl p-3 md:col-span-2">
+                    <p className="text-slate-500 mb-1">نمط آخر شمعة</p>
+                    <p className="font-bold">{candlePattern ? `${candlePattern.name} — ${candlePattern.bias}` : '—'}</p>
+                    {candlePattern && <p className="text-slate-500 mt-1">{candlePattern.explanation}</p>}
+                  </div>
+                </div>
+                <p className="text-[11px] text-slate-600 mt-2">هذه قراءات وصفية من بيانات تاريخية، وليست توصية شراء أو بيع.</p>
               </div>
 
               <div className="mt-5 pt-4 border-t border-dark-700">

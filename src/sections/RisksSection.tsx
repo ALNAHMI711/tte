@@ -3,11 +3,13 @@ import { Save, ShieldAlert, Zap } from 'lucide-react';
 import { supabase } from '../lib/supabase';
 import type { RiskLimits } from '../lib/types';
 import { logAudit } from '../lib/helpers';
+import { validateRiskLimits } from '../lib/trading';
 
 export function RisksSection() {
   const [limits, setLimits] = useState<RiskLimits | null>(null);
   const [busy, setBusy] = useState(false);
   const [saved, setSaved] = useState(false);
+  const [error, setError] = useState('');
 
   useEffect(() => {
     supabase.from('risk_limits').select('*').eq('id', 1).maybeSingle().then(({ data }) => {
@@ -17,20 +19,12 @@ export function RisksSection() {
 
   const save = async () => {
     if (!limits) return;
-    const values = [
-      limits.max_order_size,
-      limits.max_exposure,
-      limits.max_daily_loss_pct,
-      limits.max_slippage_pct,
-      limits.max_orders_per_hour,
-      limits.circuit_breaker_threshold_pct,
-    ];
-    if (values.some((value) => !Number.isFinite(value) || value < 0)) {
-      return alert('أدخل حدود مخاطر رقمية غير سالبة.');
+    const validationErrors = validateRiskLimits(limits);
+    if (validationErrors.length > 0) {
+      setError(validationErrors.join(' '));
+      return;
     }
-    if (limits.max_exposure < limits.max_order_size) {
-      return alert('أقصى تعرض يجب أن يكون مساويًا لأقصى حجم صفقة أو أكبر منه.');
-    }
+    setError('');
     setBusy(true);
     const { error } = await supabase
       .from('risk_limits')
@@ -46,13 +40,13 @@ export function RisksSection() {
       })
       .eq('id', 1);
     setBusy(false);
-    if (error) return alert('تعذر الحفظ: ' + error.message);
+    if (error) { setError('تعذر الحفظ: ' + error.message); return; }
     await logAudit('risk', 'تم تحديث حدود المخاطر', 'warning');
     setSaved(true);
     setTimeout(() => setSaved(false), 2000);
   };
 
-  if (!limits) return <div className="text-slate-400">جارٍ التحميل…</div>;
+  if (!limits) return <div className="text-slate-400" role="status" aria-live="polite">جارٍ التحميل…</div>;
 
   const set = (patch: Partial<RiskLimits>) => setLimits({ ...limits, ...patch });
 
@@ -69,28 +63,28 @@ export function RisksSection() {
         <h3 className="font-bold mb-4">حدود المخاطر</h3>
         <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
           <div>
-            <label className="label">أقصى حجم للصفقة ($)</label>
-            <input className="input" type="number" value={limits.max_order_size} onChange={(e) => set({ max_order_size: Number(e.target.value) })} />
+            <label className="label" htmlFor="risk-max-order-size">أقصى حجم للصفقة ($)</label>
+            <input id="risk-max-order-size" className="input" type="number" min="0.01" step="0.01" value={limits.max_order_size} onChange={(e) => set({ max_order_size: Number(e.target.value) })} />
           </div>
           <div>
-            <label className="label">أقصى تعرض إجمالي ($)</label>
-            <input className="input" type="number" value={limits.max_exposure} onChange={(e) => set({ max_exposure: Number(e.target.value) })} />
+            <label className="label" htmlFor="risk-max-exposure">أقصى تعرض إجمالي ($)</label>
+            <input id="risk-max-exposure" className="input" type="number" min="0.01" step="0.01" value={limits.max_exposure} onChange={(e) => set({ max_exposure: Number(e.target.value) })} />
           </div>
           <div>
-            <label className="label">أقصى خسارة يومية (%)</label>
-            <input className="input" type="number" step="0.1" value={limits.max_daily_loss_pct} onChange={(e) => set({ max_daily_loss_pct: Number(e.target.value) })} />
+            <label className="label" htmlFor="risk-max-daily-loss">أقصى خسارة يومية (%)</label>
+            <input id="risk-max-daily-loss" className="input" type="number" min="0.1" max="100" step="0.1" value={limits.max_daily_loss_pct} onChange={(e) => set({ max_daily_loss_pct: Number(e.target.value) })} />
           </div>
           <div>
-            <label className="label">أقصى Slippage (%)</label>
-            <input className="input" type="number" step="0.01" value={limits.max_slippage_pct} onChange={(e) => set({ max_slippage_pct: Number(e.target.value) })} />
+            <label className="label" htmlFor="risk-max-slippage">أقصى Slippage (%)</label>
+            <input id="risk-max-slippage" className="input" type="number" min="0" max="100" step="0.01" value={limits.max_slippage_pct} onChange={(e) => set({ max_slippage_pct: Number(e.target.value) })} />
           </div>
           <div>
-            <label className="label">أقصى عدد أوامر / ساعة</label>
-            <input className="input" type="number" value={limits.max_orders_per_hour} onChange={(e) => set({ max_orders_per_hour: Number(e.target.value) })} />
+            <label className="label" htmlFor="risk-max-orders">أقصى عدد أوامر / ساعة</label>
+            <input id="risk-max-orders" className="input" type="number" min="1" max="1000" step="1" value={limits.max_orders_per_hour} onChange={(e) => set({ max_orders_per_hour: Number(e.target.value) })} />
           </div>
           <div>
-            <label className="label">عتبة Circuit Breaker (%)</label>
-            <input className="input" type="number" step="0.1" value={limits.circuit_breaker_threshold_pct} onChange={(e) => set({ circuit_breaker_threshold_pct: Number(e.target.value) })} />
+            <label className="label" htmlFor="risk-circuit-breaker">عتبة Circuit Breaker (%)</label>
+            <input id="risk-circuit-breaker" className="input" type="number" min="0.1" max="100" step="0.1" value={limits.circuit_breaker_threshold_pct} onChange={(e) => set({ circuit_breaker_threshold_pct: Number(e.target.value) })} />
           </div>
         </div>
         <label className="flex items-center gap-2 mt-5 text-sm cursor-pointer">
@@ -108,7 +102,8 @@ export function RisksSection() {
             <Save size={16} />
             حفظ الحدود
           </button>
-          {saved && <span className="text-sm text-emerald-400">تم الحفظ بنجاح</span>}
+          {saved && <span className="text-sm text-emerald-400" role="status">تم الحفظ بنجاح</span>}
+          {error && <span className="text-sm text-red-400" role="alert">{error}</span>}
         </div>
       </div>
     </div>

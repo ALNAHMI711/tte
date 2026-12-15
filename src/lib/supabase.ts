@@ -1,14 +1,16 @@
 import { createClient } from '@supabase/supabase-js';
+import { validateSupabaseConfig } from './config';
 
-const supabaseUrl = import.meta.env.VITE_SUPABASE_URL?.trim() ?? '';
-const supabaseAnonKey = import.meta.env.VITE_SUPABASE_ANON_KEY?.trim() ?? '';
+export const supabaseConfig = validateSupabaseConfig(
+  import.meta.env.VITE_SUPABASE_URL,
+  import.meta.env.VITE_SUPABASE_ANON_KEY,
+);
+export const isSupabaseConfigured = supabaseConfig.errors.length === 0;
 
-export const isSupabaseConfigured = Boolean(supabaseUrl && supabaseAnonKey);
-
-// Use inert placeholders when configuration is absent so module loading does
-// not crash before the UI can explain which environment variables are missing.
-// The app does not render data sections in that state.
+// Use inert placeholders when configuration is absent or invalid so module
+// loading does not crash before the UI can explain what must be fixed. The
+// app does not render data sections in that state.
 export const supabase = createClient(
-  supabaseUrl || 'https://example.invalid',
-  supabaseAnonKey || 'missing-anon-key',
+  isSupabaseConfigured ? supabaseConfig.url : 'https://example.invalid',
+  isSupabaseConfigured ? supabaseConfig.anonKey : 'missing-anon-key',
 );
