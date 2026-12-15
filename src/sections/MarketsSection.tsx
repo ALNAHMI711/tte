@@ -6,10 +6,12 @@ import { fetchMarketData, formatDateTime, formatNumber, logAudit } from '../lib/
 import { isValidSymbol, normalizeSymbol } from '../lib/trading';
 import { CandleChart } from '../components/CandleChart';
 import {
+  adxSeries,
   atrSeries,
   detectCandlePattern,
   emaSeries,
   lastValue,
+  rocSeries,
   stochasticSeries,
   summarizeCandles,
   vwapSeries,
@@ -156,6 +158,7 @@ export function MarketsSection() {
   const localIndicators = useMemo(() => {
     const closes = candles.map((candle) => candle.close);
     const stochastic = stochasticSeries(candles);
+    const adx = adxSeries(candles, 14);
     return {
       ema9: lastValue(emaSeries(closes, 9)),
       ema21: lastValue(emaSeries(closes, 21)),
@@ -163,6 +166,10 @@ export function MarketsSection() {
       vwap: lastValue(vwapSeries(candles)),
       stochasticK: lastValue(stochastic.k),
       stochasticD: lastValue(stochastic.d),
+      adx14: lastValue(adx.adx),
+      plusDi: lastValue(adx.plusDi),
+      minusDi: lastValue(adx.minusDi),
+      roc12: lastValue(rocSeries(closes, 12)),
     };
   }, [candles]);
 
@@ -400,6 +407,21 @@ export function MarketsSection() {
                   <div className="bg-dark-800 rounded-xl p-3">
                     <p className="text-slate-500 mb-1">مقاومة آخر 50 شمعة</p>
                     <p className="font-bold text-red-400">{formatNumber(candleSummary.resistance)}</p>
+                  </div>
+                  <div className="bg-dark-800 rounded-xl p-3">
+                    <p className="text-slate-500 mb-1">ADX 14 / قوة الاتجاه</p>
+                    <p className="font-bold">{formatNumber(localIndicators.adx14, 1)}</p>
+                    <p className="text-slate-500 mt-1">
+                      +DI {formatNumber(localIndicators.plusDi, 1)} · −DI {formatNumber(localIndicators.minusDi, 1)}
+                      {localIndicators.adx14 !== null && (localIndicators.adx14 >= 25 ? ' — اتجاه قوي نسبيًا' : ' — اتجاه ضعيف/جانبي غالبًا')}
+                    </p>
+                  </div>
+                  <div className="bg-dark-800 rounded-xl p-3">
+                    <p className="text-slate-500 mb-1">ROC 12 / زخم السعر</p>
+                    <p className={`font-bold ${(localIndicators.roc12 ?? 0) >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>
+                      {localIndicators.roc12 === null ? '—' : `${formatNumber(localIndicators.roc12, 2)}%`}
+                    </p>
+                    <p className="text-slate-500 mt-1">تغير الإغلاق مقارنة قبل 12 شمعة</p>
                   </div>
                   <div className="bg-dark-800 rounded-xl p-3 md:col-span-2">
                     <p className="text-slate-500 mb-1">نمط آخر شمعة</p>

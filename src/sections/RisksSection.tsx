@@ -13,7 +13,17 @@ export function RisksSection() {
 
   useEffect(() => {
     supabase.from('risk_limits').select('*').eq('id', 1).maybeSingle().then(({ data }) => {
-      if (data) setLimits(data as RiskLimits);
+      if (data) {
+        const row = data as RiskLimits;
+        setLimits({
+          ...row,
+          max_weekly_loss_pct: row.max_weekly_loss_pct ?? 6,
+          max_open_positions: row.max_open_positions ?? 5,
+          max_symbol_exposure_pct: row.max_symbol_exposure_pct ?? 40,
+          risk_per_trade_pct: row.risk_per_trade_pct ?? 1,
+          min_reward_risk: row.min_reward_risk ?? 1.5,
+        });
+      }
     });
   }, []);
 
@@ -36,6 +46,11 @@ export function RisksSection() {
         max_orders_per_hour: limits.max_orders_per_hour,
         circuit_breaker_enabled: limits.circuit_breaker_enabled,
         circuit_breaker_threshold_pct: limits.circuit_breaker_threshold_pct,
+        max_weekly_loss_pct: limits.max_weekly_loss_pct,
+        max_open_positions: limits.max_open_positions,
+        max_symbol_exposure_pct: limits.max_symbol_exposure_pct,
+        risk_per_trade_pct: limits.risk_per_trade_pct,
+        min_reward_risk: limits.min_reward_risk,
         updated_at: new Date().toISOString(),
       })
       .eq('id', 1);
@@ -86,7 +101,30 @@ export function RisksSection() {
             <label className="label" htmlFor="risk-circuit-breaker">عتبة Circuit Breaker (%)</label>
             <input id="risk-circuit-breaker" className="input" type="number" min="0.1" max="100" step="0.1" value={limits.circuit_breaker_threshold_pct} onChange={(e) => set({ circuit_breaker_threshold_pct: Number(e.target.value) })} />
           </div>
+          <div>
+            <label className="label" htmlFor="risk-max-weekly-loss">أقصى خسارة أسبوعية (%)</label>
+            <input id="risk-max-weekly-loss" className="input" type="number" min="0.1" max="100" step="0.1" value={limits.max_weekly_loss_pct ?? 6} onChange={(e) => set({ max_weekly_loss_pct: Number(e.target.value) })} />
+          </div>
+          <div>
+            <label className="label" htmlFor="risk-max-open-positions">أقصى صفقات مفتوحة</label>
+            <input id="risk-max-open-positions" className="input" type="number" min="1" max="100" step="1" value={limits.max_open_positions ?? 5} onChange={(e) => set({ max_open_positions: Number(e.target.value) })} />
+          </div>
+          <div>
+            <label className="label" htmlFor="risk-max-symbol-exposure">أقصى تعرض لرمز واحد (% من صافي القيمة)</label>
+            <input id="risk-max-symbol-exposure" className="input" type="number" min="0.1" max="100" step="0.5" value={limits.max_symbol_exposure_pct ?? 40} onChange={(e) => set({ max_symbol_exposure_pct: Number(e.target.value) })} />
+          </div>
+          <div>
+            <label className="label" htmlFor="risk-per-trade">مخاطرة الصفقة عند الوقف (% كحد أقصى)</label>
+            <input id="risk-per-trade" className="input" type="number" min="0.01" max="10" step="0.1" value={limits.risk_per_trade_pct ?? 1} onChange={(e) => set({ risk_per_trade_pct: Number(e.target.value) })} />
+          </div>
+          <div>
+            <label className="label" htmlFor="risk-min-reward-risk">أدنى عائد مقابل مخاطرة</label>
+            <input id="risk-min-reward-risk" className="input" type="number" min="0.1" max="20" step="0.1" value={limits.min_reward_risk ?? 1.5} onChange={(e) => set({ min_reward_risk: Number(e.target.value) })} />
+          </div>
         </div>
+        <p className="text-[11px] text-slate-500 mt-3">
+          تُفرض هذه البوابات أيضاً داخل قاعدة البيانات عند فتح صفقة Paper عبر الدفتر الذري، فلا يمكن تجاوزها بتعديل الواجهة وحدها.
+        </p>
         <label className="flex items-center gap-2 mt-5 text-sm cursor-pointer">
           <input
             type="checkbox"

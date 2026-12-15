@@ -157,6 +157,14 @@ export interface RiskLimits {
   max_orders_per_hour: number;
   circuit_breaker_enabled: boolean;
   circuit_breaker_threshold_pct: number;
+  // Added by the paper-atomic-ledger consolidation migration. Optional in
+  // the type so a not-yet-migrated database fails visibly in the UI instead
+  // of crashing; the RPC applies the same defaults server-side.
+  max_weekly_loss_pct?: number;
+  max_open_positions?: number;
+  max_symbol_exposure_pct?: number;
+  risk_per_trade_pct?: number;
+  min_reward_risk?: number;
   updated_at: string;
 }
 
@@ -194,6 +202,9 @@ export interface PaperPosition {
   status: 'open' | 'closed';
   opened_at: string;
   closed_at: string | null;
+  client_order_id?: string | null;
+  stop_loss_price?: number | null;
+  take_profit_price?: number | null;
 }
 
 export interface AuditLog {

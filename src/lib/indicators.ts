@@ -283,6 +283,82 @@ export function detectCandlePattern(candles: CandleLike[]): CandlePattern | null
   };
 }
 
+/** Rate of change (%) over `period` closes. Ported concept from the old
+ * chart-indicators branch registry; null until enough closes exist. */
+export function rocSeries(values: number[], period = 12): NumericSeries {
+  return values.map((value, index) => {
+    if (!Number.isInteger(period) || period <= 0 || index < period) return null;
+    const base = values[index - period];
+    if (!Number.isFinite(value) || !Number.isFinite(base) || base <= 0) return null;
+    return ((value - base) / base) * 100;
+  });
+}
+
+export interface AdxSeries {
+  adx: NumericSeries;
+  plusDi: NumericSeries;
+  minusDi: NumericSeries;
+}
+
+/**
+ * Wilder ADX with +DI/-DI. ADX measures trend strength (not direction):
+ * readings under ~20 usually mean a weak/range-bound trend, over ~25 a
+ * stronger trend. Returns nulls until 2*period candles exist.
+ */
+export function adxSeries(candles: CandleLike[], period = 14): AdxSeries {
+  const adx: NumericSeries = candles.map(() => null);
+  const plusDi: NumericSeries = candles.map(() => null);
+  const minusDi: NumericSeries = candles.map(() => null);
+  if (!Number.isInteger(period) || period <= 0 || candles.length < period * 2 + 1) {
+    return { adx, plusDi, minusDi };
+  }
+
+  const trueRanges: number[] = [];
+  const plusDm: number[] = [];
+  const minusDm: number[] = [];
+  for (let i = 1; i < candles.length; i += 1) {
+    const current = candles[i];
+    const previous = candles[i - 1];
+    trueRanges.push(Math.max(
+      current.high - current.low,
+      Math.abs(current.high - previous.close),
+      Math.abs(current.low - previous.close),
+    ));
+    const upMove = current.high - previous.high;
+    const downMove = previous.low - current.low;
+    plusDm.push(upMove > downMove && upMove > 0 ? upMove : 0);
+    minusDm.push(downMove > upMove && downMove > 0 ? downMove : 0);
+  }
+
+  const wilderSum = (values: number[], endExclusive: number) => {
+    let sum = values.slice(0, period).reduce((total, value) => total + value, 0);
+    for (let i = period; i < endExclusive; i += 1) {
+      sum = sum - sum / period + values[i];
+    }
+    return sum;
+  };
+
+  const dxValues: number[] = [];
+  for (let i = period; i < trueRanges.length; i += 1) {
+    const smoothedTr = wilderSum(trueRanges, i + 1);
+    const smoothedPlus = wilderSum(plusDm, i + 1);
+    const smoothedMinus = wilderSum(minusDm, i + 1);
+    const candleIndex = i + 1;
+    if (smoothedTr <= 0) continue;
+    const plus = (smoothedPlus / smoothedTr) * 100;
+    const minus = (smoothedMinus / smoothedTr) * 100;
+    plusDi[candleIndex] = plus;
+    minusDi[candleIndex] = minus;
+    const denominator = plus + minus;
+    dxValues.push(denominator === 0 ? 0 : (Math.abs(plus - minus) / denominator) * 100);
+    if (dxValues.length >= period) {
+      const window = dxValues.slice(-period);
+      adx[candleIndex] = window.reduce((total, value) => total + value, 0) / period;
+    }
+  }
+  return { adx, plusDi, minusDi };
+}
+
 export function lastValue(series: NumericSeries): number | null {
   for (let i = series.length - 1; i >= 0; i -= 1) {
     if (series[i] !== null && Number.isFinite(series[i])) return series[i];
