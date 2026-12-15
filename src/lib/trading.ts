@@ -246,6 +246,11 @@ export interface RiskLimitValues {
   max_slippage_pct: number;
   max_orders_per_hour: number;
   circuit_breaker_threshold_pct: number;
+  max_weekly_loss_pct?: number;
+  max_open_positions?: number;
+  max_symbol_exposure_pct?: number;
+  risk_per_trade_pct?: number;
+  min_reward_risk?: number;
 }
 
 /**
@@ -256,7 +261,7 @@ export interface RiskLimitValues {
 export function validateRiskLimits(limits: RiskLimitValues): string[] {
   const errors: string[] = [];
   const entries = Object.entries(limits) as [keyof RiskLimitValues, number][];
-  if (entries.some(([, value]) => !Number.isFinite(value))) {
+  if (entries.some(([, value]) => value !== undefined && !Number.isFinite(value))) {
     return ['أدخل قيمًا رقمية صالحة في جميع حدود المخاطر.'];
   }
   if (limits.max_order_size <= 0) errors.push('أقصى حجم للصفقة يجب أن يكون أكبر من صفر.');
@@ -277,6 +282,31 @@ export function validateRiskLimits(limits: RiskLimitValues): string[] {
   if (limits.circuit_breaker_threshold_pct <= 0 ||
       limits.circuit_breaker_threshold_pct > 100) {
     errors.push('عتبة قاطع الدائرة يجب أن تكون أكبر من صفر ولا تتجاوز 100%.');
+  }
+  if (limits.max_weekly_loss_pct !== undefined &&
+      (limits.max_weekly_loss_pct <= 0 || limits.max_weekly_loss_pct > 100)) {
+    errors.push('أقصى خسارة أسبوعية يجب أن تكون أكبر من صفر ولا تتجاوز 100%.');
+  }
+  if (limits.max_weekly_loss_pct !== undefined &&
+      limits.max_weekly_loss_pct < limits.max_daily_loss_pct) {
+    errors.push('حد الخسارة الأسبوعية يجب أن يكون مساويًا لحد الخسارة اليومية أو أكبر منه.');
+  }
+  if (limits.max_open_positions !== undefined &&
+      (!Number.isInteger(limits.max_open_positions) ||
+        limits.max_open_positions < 1 || limits.max_open_positions > 100)) {
+    errors.push('أقصى عدد صفقات مفتوحة يجب أن يكون عددًا صحيحًا بين 1 و100.');
+  }
+  if (limits.max_symbol_exposure_pct !== undefined &&
+      (limits.max_symbol_exposure_pct <= 0 || limits.max_symbol_exposure_pct > 100)) {
+    errors.push('أقصى تعرض لرمز واحد يجب أن يكون أكبر من صفر ولا يتجاوز 100% من صافي القيمة.');
+  }
+  if (limits.risk_per_trade_pct !== undefined &&
+      (limits.risk_per_trade_pct <= 0 || limits.risk_per_trade_pct > 10)) {
+    errors.push('مخاطرة الصفقة الواحدة يجب أن تكون أكبر من صفر ولا تتجاوز 10%.');
+  }
+  if (limits.min_reward_risk !== undefined &&
+      (limits.min_reward_risk <= 0 || limits.min_reward_risk > 20)) {
+    errors.push('أدنى عائد مقابل مخاطرة يجب أن يكون أكبر من صفر ولا يتجاوز 20.');
   }
   return errors;
 }

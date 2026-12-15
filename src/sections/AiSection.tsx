@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { BrainCircuit, ShieldCheck, ShieldX, RefreshCw } from 'lucide-react';
 import { supabase } from '../lib/supabase';
-import type { AiSignal, PaperAccount, Strategy } from '../lib/types';
+import type { AiSignal, Strategy } from '../lib/types';
 import { fetchMarketData, formatDateTime, formatNumber, logAudit, useSystemState } from '../lib/helpers';
 import { evaluateSignal } from '../lib/trading';
 import {
@@ -122,32 +122,24 @@ export function AiSection() {
         market.price > 0
       ) {
         const size = Math.min(Number(strategy.take_profit_pct ?? 4) * 25 || 100, 500);
-        const [{ data: acc }, { data: openRows }] = await Promise.all([
-          supabase.from('paper_accounts').select('*').eq('id', 1).maybeSingle(),
-          supabase.from('paper_positions').select('quantity').eq('status', 'open'),
-        ]);
-        const acct = acc as PaperAccount | null;
-        const openExposure = (openRows ?? []).reduce(
-          (total, row) => total + Number(row.quantity),
-          0,
-        );
-        if (acct && openExposure + size <= acct.balance) {
-          const { error: positionError } = await supabase.from('paper_positions').insert({
-            symbol,
-            side: direction,
-            quantity: size,
-            entry_price: market.price,
-            current_price: market.price,
-            pnl: 0,
-          });
-          if (!positionError) {
-            await supabase.from('audit_logs').insert({
-              category: 'ai',
-              action: `نسخ تلقائي: صفقة تجريبية ${direction === 'long' ? 'شراء' : 'بيع'} ${size}$ على ${symbol} عند سعر ${market.price} بناءً على إشارة معتمدة`,
-              severity: 'info',
-            });
-          }
-        }
+        // Atomic ledger RPC re-checks every risk gate server-side; a
+        // rejection here is recorded, never bypassed with a direct insert.
+        const { error: positionError } = await supabase.rpc('open_paper_position', {
+          p_symbol: symbol,
+          p_side: direction,
+          p_quantity: size,
+          p_entry_price: market.price,
+          p_client_order_id: `signal-${(created as AiSignal).id}`,
+          p_stop_loss_price: null,
+          p_take_profit_price: null,
+        });
+        await supabase.from('audit_logs').insert({
+          category: 'ai',
+          action: positionError
+            ? `نسخ تلقائي مرفوض بواسطة بوابات المخاطر على ${symbol}: ${positionError.message}`
+            : `نسخ تلقائي: صفقة تجريبية ${direction === 'long' ? 'شراء' : 'بيع'} ${size}$ على ${symbol} عند سعر ${market.price} بناءً على إشارة معتمدة`,
+          severity: positionError ? 'warning' : 'info',
+        });
       }
 
       load();

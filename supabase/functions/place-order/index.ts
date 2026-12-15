@@ -528,8 +528,31 @@ Deno.serve(async (req: Request) => {
       { signal: AbortSignal.timeout(8000) }
     );
     const info = await exchangeInfo.json().catch(() => null);
-    const lotFilter = info?.symbols?.[0]?.filters?.find((f: { filterType: string }) => f.filterType === 'LOT_SIZE');
-    const stepSize = Number(lotFilter?.stepSize ?? 0.0001);
+    // Fail closed on exchange filters (ported from the old order_filters
+    // branch): never guess step/tick/minimums for a real order.
+    const symbolFilters = info?.symbols?.[0]?.filters as
+      | { filterType: string; [key: string]: unknown }[]
+      | undefined;
+    const lotFilter = symbolFilters?.find((f) => f.filterType === 'LOT_SIZE');
+    const tickFilter = symbolFilters?.find((f) => f.filterType === 'PRICE_FILTER');
+    const notionalFilter = symbolFilters?.find(
+      (f) => f.filterType === 'NOTIONAL' || f.filterType === 'MIN_NOTIONAL',
+    );
+    const stepSize = Number(lotFilter?.stepSize);
+    const minQty = Number(lotFilter?.minQty);
+    const maxQty = Number(lotFilter?.maxQty);
+    const tickSize = Number(tickFilter?.tickSize);
+    const minNotional = Number(notionalFilter?.minNotional);
+    if (
+      !exchangeInfo.ok || !lotFilter || !tickFilter ||
+      ![stepSize, minQty, tickSize].every((v) => Number.isFinite(v) && v > 0)
+    ) {
+      await supabase.from('orders').insert({ platform_id: platformId, symbol, side, order_type: orderType, quantity, status: 'rejected', mode: 'live' });
+      return new Response(
+        JSON.stringify({ error: `تعذر التحقق من فلاتر ${symbol} لدى المنصة؛ رُفض الأمر احتياطيًا.` }),
+        { status: 502, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+      );
+    }
     // For resting orders the operator's target price IS the reference price;
     // market orders use the live ticker for the USD -> base quantity conversion.
     let referencePrice = marketPrice;
@@ -538,20 +561,26 @@ Deno.serve(async (req: Request) => {
     let baseQty = quantity / referencePrice;
     baseQty = Math.floor(baseQty / stepSize) * stepSize;
     // Trim floating point noise to the step's decimals.
-    const decimals = (String(lotFilter?.stepSize ?? '0.0001').split('.')[1] ?? '').length;
+    const decimals = (String(lotFilter.stepSize).split('.')[1] ?? '').length;
     baseQty = Number(baseQty.toFixed(decimals));
-    if (baseQty <= 0) {
+    const finalNotional = baseQty * referencePrice;
+    if (
+      baseQty <= 0 || baseQty < minQty ||
+      (Number.isFinite(maxQty) && maxQty > 0 && baseQty > maxQty) ||
+      (Number.isFinite(minNotional) && minNotional > 0 && finalNotional < minNotional)
+    ) {
       await supabase.from('orders').insert({ platform_id: platformId, symbol, side, order_type: orderType, quantity, status: 'rejected', mode: 'live' });
       return new Response(
-        JSON.stringify({ error: `الحجم صغير جدًا لـ ${symbol}. أدخل قيمة أكبر.` }),
+        JSON.stringify({
+          error: `الحجم لا يجتاز فلاتر ${symbol} (أدنى كمية ${minQty}` +
+            `${Number.isFinite(minNotional) && minNotional > 0 ? `، أدنى قيمة ${minNotional}$` : ''}). أدخل قيمة أكبر.`,
+        }),
         { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
       );
     }
 
     // Round the trigger/limit prices to the symbol's price tick (PRICE_FILTER).
-    const tickFilter = info?.symbols?.[0]?.filters?.find((f: { filterType: string }) => f.filterType === 'PRICE_FILTER');
-    const tickSize = Number(tickFilter?.tickSize ?? 0.01);
-    const tickDecimals = (String(tickFilter?.tickSize ?? '0.01').split('.')[1] ?? '').length;
+    const tickDecimals = (String(tickFilter.tickSize).split('.')[1] ?? '').length;
     const roundToTick = (p: number) => Number((Math.floor(p / tickSize) * tickSize).toFixed(tickDecimals));
 
     const binanceType =

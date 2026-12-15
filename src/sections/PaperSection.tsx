@@ -1,10 +1,11 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Bot, RefreshCw, TrendingUp, TrendingDown } from 'lucide-react';
 import { supabase } from '../lib/supabase';
-import type { PaperAccount, PaperPosition } from '../lib/types';
-import { fetchMarketData, formatNumber, logAudit } from '../lib/helpers';
+import type { PaperAccount, PaperPosition, RiskLimits } from '../lib/types';
+import { fetchMarketData, formatNumber, useSystemState } from '../lib/helpers';
 import { calculatePaperPnl, isValidSymbol, normalizeSymbol } from '../lib/trading';
 import { calculatePositionSize } from '../lib/strategyEngine';
+import { evaluatePaperRisk } from '../lib/riskGates';
 
 export function PaperSection() {
   const [account, setAccount] = useState<PaperAccount | null>(null);
@@ -19,6 +20,12 @@ export function PaperSection() {
   const [riskPct, setRiskPct] = useState('1');
   const [entryPriceInput, setEntryPriceInput] = useState('');
   const [stopPriceInput, setStopPriceInput] = useState('');
+  const [stopLossInput, setStopLossInput] = useState('');
+  const [takeProfitInput, setTakeProfitInput] = useState('');
+  const systemState = useSystemState();
+  // Reused for an identical retry so a network timeout cannot open a
+  // duplicate position; the RPC returns the original row for the same id.
+  const pendingOpenRef = useRef<{ key: string; id: string } | null>(null);
 
   const load = () => {
     supabase.from('paper_accounts').select('*').eq('id', 1).maybeSingle().then(({ data }) => data && setAccount(data as PaperAccount));
@@ -32,45 +39,96 @@ export function PaperSection() {
   const openPosition = async () => {
     const normalizedSymbol = normalizeSymbol(symbol);
     const qty = Number(size);
-    if (!isValidSymbol(normalizedSymbol)) return alert('أدخل رمزًا صحيحًا مثل BTCUSDT.');
-    if (!Number.isFinite(qty) || qty <= 0) return alert('أدخل حجمًا أكبر من صفر.');
+    const stopLoss = stopLossInput.trim() === '' ? null : Number(stopLossInput);
+    const takeProfit = takeProfitInput.trim() === '' ? null : Number(takeProfitInput);
+    setMessage('');
+    setErrorMessage('');
+    if (!isValidSymbol(normalizedSymbol)) {
+      setErrorMessage('أدخل رمزًا صحيحًا مثل BTCUSDT.');
+      return;
+    }
+    if (!Number.isFinite(qty) || qty <= 0) {
+      setErrorMessage('أدخل حجمًا أكبر من صفر.');
+      return;
+    }
 
     setBusy(true);
     try {
-      const [{ data: acc }, { data: openRows }, market] = await Promise.all([
-        supabase.from('paper_accounts').select('*').eq('id', 1).maybeSingle(),
-        supabase.from('paper_positions').select('quantity').eq('status', 'open'),
-        fetchMarketData(normalizedSymbol, '1h'),
-      ]);
+      const [{ data: acc }, { data: positionRows }, { data: limitsRow }, market] =
+        await Promise.all([
+          supabase.from('paper_accounts').select('*').eq('id', 1).maybeSingle(),
+          supabase.from('paper_positions').select('*')
+            .order('opened_at', { ascending: false }).limit(200),
+          supabase.from('risk_limits').select('*').eq('id', 1).maybeSingle(),
+          fetchMarketData(normalizedSymbol, '1h'),
+        ]);
       const account2 = acc as PaperAccount | null;
-      const openExposure = (openRows ?? []).reduce(
-        (total, row) => total + Number(row.quantity),
-        0,
-      );
+      const limits = limitsRow as RiskLimits | null;
       if (!account2) throw new Error('تعذر قراءة الحساب التجريبي.');
-      if (openExposure + qty > account2.balance) {
-        return alert('الحجم يتجاوز الرصيد المتاح بعد احتساب الصفقات المفتوحة.');
-      }
+      if (!limits) throw new Error('تعذر قراءة حدود المخاطر؛ لن تُفتح صفقة دون بوابات مخاطر.');
       if (!market.price || market.price <= 0) {
         throw new Error(`تعذر جلب السعر الحقيقي للرمز ${normalizedSymbol}.`);
       }
 
-      const { error } = await supabase.from('paper_positions').insert({
+      const rows = (positionRows ?? []) as PaperPosition[];
+      const decision = evaluatePaperRisk({
         symbol: normalizedSymbol,
         side,
-        quantity: qty,
-        entry_price: market.price,
-        current_price: market.price,
-        pnl: 0,
+        notional: qty,
+        entryPrice: market.price,
+        stopLossPrice: stopLoss,
+        takeProfitPrice: takeProfit,
+        accountBalance: account2.balance,
+        accountEquity: account2.equity,
+        openPositions: rows.filter((row) => row.status === 'open'),
+        closedPositions: rows.filter((row) => row.status === 'closed'),
+        killSwitch: Boolean(systemState?.kill_switch),
+        emergencyMode: systemState?.mode === 'emergency',
+        limits: {
+          max_order_size: limits.max_order_size,
+          max_exposure: limits.max_exposure,
+          max_daily_loss_pct: limits.max_daily_loss_pct,
+          max_weekly_loss_pct: limits.max_weekly_loss_pct ?? 6,
+          max_open_positions: limits.max_open_positions ?? 5,
+          max_symbol_exposure_pct: limits.max_symbol_exposure_pct ?? 40,
+          risk_per_trade_pct: limits.risk_per_trade_pct ?? 1,
+          min_reward_risk: limits.min_reward_risk ?? 1.5,
+        },
       });
-      if (error) throw new Error(error.message);
-      await logAudit(
-        'paper',
-        `فتح صفقة تجريبية ${side === 'long' ? 'شراء' : 'بيع'} على ${normalizedSymbol} بحجم ${qty}$ عند سعر ${market.price}`,
+      if (!decision.approved) {
+        setErrorMessage(`رفض محرك المخاطر الصفقة: ${decision.reasons.join(' ')}`);
+        return;
+      }
+
+      const requestKey = [normalizedSymbol, side, qty, market.price, stopLoss, takeProfit].join('|');
+      if (pendingOpenRef.current?.key !== requestKey) {
+        pendingOpenRef.current = { key: requestKey, id: crypto.randomUUID() };
+      }
+      const { error } = await supabase.rpc('open_paper_position', {
+        p_symbol: normalizedSymbol,
+        p_side: side,
+        p_quantity: qty,
+        p_entry_price: market.price,
+        p_client_order_id: pendingOpenRef.current.id,
+        p_stop_loss_price: stopLoss,
+        p_take_profit_price: takeProfit,
+      });
+      if (error) {
+        throw new Error(
+          `${error.message} — تأكد من تطبيق ترحيل الدفتر الذري 20261215000000 في Supabase.`,
+        );
+      }
+      pendingOpenRef.current = null;
+      setMessage(
+        `فُتحت صفقة تجريبية ${side === 'long' ? 'شراء' : 'بيع'} على ${normalizedSymbol} ` +
+        `بحجم ${qty}$ عند سعر ${market.price} عبر الدفتر الذري.` +
+        (decision.rewardRisk !== null
+          ? ` العائد مقابل المخاطرة: ${decision.rewardRisk.toFixed(2)}.`
+          : ''),
       );
       load();
     } catch (error) {
-      alert(error instanceof Error ? error.message : 'تعذر فتح الصفقة التجريبية.');
+      setErrorMessage(error instanceof Error ? error.message : 'تعذر فتح الصفقة التجريبية.');
     } finally {
       setBusy(false);
     }
@@ -79,49 +137,33 @@ export function PaperSection() {
   const closePosition = async (p: PaperPosition) => {
     if (p.status !== 'open') return;
     setBusy(true);
+    setMessage('');
+    setErrorMessage('');
     try {
       const market = await fetchMarketData(p.symbol, '1h');
       if (!market.price || market.price <= 0) {
         throw new Error(`تعذر جلب السعر الحقيقي للرمز ${p.symbol}.`);
       }
-      const pnl = calculatePaperPnl(p.side, p.quantity, p.entry_price, market.price);
-      const { data: acc } = await supabase
-        .from('paper_accounts')
-        .select('*')
-        .eq('id', 1)
-        .maybeSingle();
-      const account2 = acc as PaperAccount | null;
-      if (!account2) throw new Error('تعذر قراءة الحساب التجريبي.');
-
-      const { error: positionError } = await supabase
-        .from('paper_positions')
-        .update({
-          status: 'closed',
-          current_price: market.price,
-          pnl,
-          closed_at: new Date().toISOString(),
-        })
-        .eq('id', p.id)
-        .eq('status', 'open');
-      if (positionError) throw new Error(positionError.message);
-
-      const { error: accountError } = await supabase
-        .from('paper_accounts')
-        .update({
-          balance: account2.balance + pnl,
-          equity: account2.equity + pnl,
-          updated_at: new Date().toISOString(),
-        })
-        .eq('id', 1);
-      if (accountError) throw new Error(accountError.message);
-
-      await logAudit(
-        'paper',
-        `إغلاق صفقة ${p.symbol} عند سعر ${market.price} بنتيجة ${pnl >= 0 ? '+' : ''}${pnl.toFixed(2)}$`,
+      // Atomic close: pnl, balance/equity, ledger and audit move together
+      // in the database; a retry of an already-closed position is a no-op.
+      const { data, error } = await supabase.rpc('close_paper_position', {
+        p_position_id: p.id,
+        p_exit_price: market.price,
+        p_client_order_id: `close-${p.id}`,
+      });
+      if (error) {
+        throw new Error(
+          `${error.message} — تأكد من تطبيق ترحيل الدفتر الذري 20261215000000 في Supabase.`,
+        );
+      }
+      const closed = data as PaperPosition | null;
+      const pnl = closed?.pnl ?? calculatePaperPnl(p.side, p.quantity, p.entry_price, market.price);
+      setMessage(
+        `أُغلقت صفقة ${p.symbol} عند سعر ${market.price} بنتيجة ${pnl >= 0 ? '+' : ''}${pnl.toFixed(2)}$.`,
       );
       load();
     } catch (error) {
-      alert(error instanceof Error ? error.message : 'تعذر إغلاق الصفقة التجريبية.');
+      setErrorMessage(error instanceof Error ? error.message : 'تعذر إغلاق الصفقة التجريبية.');
     } finally {
       setBusy(false);
     }
@@ -171,11 +213,24 @@ export function PaperSection() {
   };
 
   const reset = async () => {
-    if (!confirm('إعادة تعيين الحساب التجريبي إلى 100,000$؟ ستُحذف الصفقات المفتوحة.')) return;
-    await supabase.from('paper_accounts').update({ starting_balance: 100000, balance: 100000, equity: 100000, updated_at: new Date().toISOString() }).eq('id', 1);
-    await supabase.from('paper_positions').delete().eq('status', 'open');
-    await logAudit('paper', 'إعادة تعيين الحساب التجريبي', 'warning');
-    load();
+    if (!confirm('إعادة تعيين الحساب التجريبي إلى 100,000$؟ ستُحذف الصفقات المفتوحة ويبقى سجل الدفتر.')) return;
+    setBusy(true);
+    setMessage('');
+    setErrorMessage('');
+    try {
+      const { error } = await supabase.rpc('reset_paper_account');
+      if (error) {
+        throw new Error(
+          `${error.message} — تأكد من تطبيق ترحيل الدفتر الذري 20261215000000 في Supabase.`,
+        );
+      }
+      setMessage('أُعيد تعيين الحساب التجريبي عبر الدفتر الذري.');
+      load();
+    } catch (error) {
+      setErrorMessage(error instanceof Error ? error.message : 'تعذر إعادة تعيين الحساب التجريبي.');
+    } finally {
+      setBusy(false);
+    }
   };
 
   const openPositions = positions.filter((p) => p.status === 'open');
@@ -284,6 +339,17 @@ export function PaperSection() {
             <input id="paper-size" className="input" type="number" min="0" step="any" value={size} onChange={(e) => setSize(e.target.value)} />
           </div>
           <button className="btn-primary" onClick={openPosition} disabled={busy}>{busy ? "جارٍ جلب السعر…" : "فتح الصفقة"}</button>
+          <div>
+            <label className="label" htmlFor="paper-stop-loss">وقف الخسارة (اختياري)</label>
+            <input id="paper-stop-loss" className="input" type="number" min="0" step="any" value={stopLossInput} onChange={(e) => setStopLossInput(e.target.value)} />
+          </div>
+          <div>
+            <label className="label" htmlFor="paper-take-profit">جني الربح (اختياري)</label>
+            <input id="paper-take-profit" className="input" type="number" min="0" step="any" value={takeProfitInput} onChange={(e) => setTakeProfitInput(e.target.value)} />
+          </div>
+          <p className="text-[11px] text-slate-500 md:col-span-2">
+            عند إدخال الوقف والهدف يتحقق محرك المخاطر من مخاطرة الصفقة والعائد مقابل المخاطرة قبل الفتح، وتُعاد البوابات نفسها داخل قاعدة البيانات.
+          </p>
         </div>
       </div>
 
