@@ -6,6 +6,7 @@ import { fetchMarketData, formatNumber, useSystemState } from '../lib/helpers';
 import { calculatePaperPnl, isValidSymbol, normalizeSymbol } from '../lib/trading';
 import { calculatePositionSize } from '../lib/strategyEngine';
 import { evaluatePaperRisk } from '../lib/riskGates';
+import { analyzePaperPositions } from '../lib/paperAnalytics';
 
 export function PaperSection() {
   const [account, setAccount] = useState<PaperAccount | null>(null);
@@ -29,7 +30,7 @@ export function PaperSection() {
 
   const load = () => {
     supabase.from('paper_accounts').select('*').eq('id', 1).maybeSingle().then(({ data }) => data && setAccount(data as PaperAccount));
-    supabase.from('paper_positions').select('*').order('opened_at', { ascending: false }).limit(30).then(({ data }) => {
+    supabase.from('paper_positions').select('*').order('opened_at', { ascending: false }).limit(200).then(({ data }) => {
       if (data) setPositions(data as PaperPosition[]);
     });
   };
@@ -243,6 +244,15 @@ export function PaperSection() {
   const closedWinRate = closedPositions.length
     ? (closedPositions.filter((position) => position.pnl > 0).length / closedPositions.length) * 100
     : null;
+  const analytics = analyzePaperPositions(positions, account?.starting_balance ?? 0);
+  const equityValues = analytics.equityCurve.map((point) => point.equity);
+  const equityMin = equityValues.length ? Math.min(...equityValues) : 0;
+  const equityMax = equityValues.length ? Math.max(...equityValues) : 1;
+  const equityPoints = equityValues.map((value, index) => {
+    const x = equityValues.length > 1 ? (index / (equityValues.length - 1)) * 100 : 50;
+    const y = 34 - ((value - equityMin) / ((equityMax - equityMin) || 1)) * 30;
+    return `${x},${y}`;
+  }).join(' ');
   const positionSize = calculatePositionSize(
     account?.balance ?? 0,
     Number(riskPct),
@@ -283,6 +293,90 @@ export function PaperSection() {
 
       {message && <p className="rounded-xl border border-emerald-600/30 bg-emerald-500/10 px-3 py-2 text-sm text-emerald-300" role="status">{message}</p>}
       {errorMessage && <p className="rounded-xl border border-red-600/30 bg-red-500/10 px-3 py-2 text-sm text-red-300" role="alert">{errorMessage}</p>}
+
+      <div className="card">
+        <h3 className="font-bold mb-2">تحليلات الأداء التجريبي</h3>
+        {analytics.closedTrades === 0 ? (
+          <p className="text-sm text-slate-500">لا صفقات مغلقة بعد. ستظهر هنا منحنى رأس المال وعامل الربح والتراجع وسلاسل الفوز والخسارة بعد إغلاق أول صفقة.</p>
+        ) : (
+          <>
+            <div className="grid grid-cols-2 md:grid-cols-4 gap-3 text-center text-xs">
+              <div className="bg-dark-800 rounded-xl p-3">
+                <p className="text-slate-500 mb-1">صفقات مغلقة / فوز</p>
+                <p className="font-bold">{analytics.closedTrades} / {analytics.winRatePct ?? '—'}%</p>
+              </div>
+              <div className="bg-dark-800 rounded-xl p-3">
+                <p className="text-slate-500 mb-1">عامل الربح / التوقع</p>
+                <p className="font-bold">{analytics.profitFactor ?? '—'} / {formatNumber(analytics.expectancy)} $</p>
+              </div>
+              <div className="bg-dark-800 rounded-xl p-3">
+                <p className="text-slate-500 mb-1">متوسط الربح / الخسارة</p>
+                <p className="font-bold">{formatNumber(analytics.averageWin)} / {formatNumber(analytics.averageLoss)} $</p>
+              </div>
+              <div className="bg-dark-800 rounded-xl p-3">
+                <p className="text-slate-500 mb-1">أفضل / أسوأ صفقة</p>
+                <p className="font-bold">{formatNumber(analytics.bestTradePnl)} / {formatNumber(analytics.worstTradePnl)} $</p>
+              </div>
+              <div className="bg-dark-800 rounded-xl p-3">
+                <p className="text-slate-500 mb-1">أقصى تراجع محقق</p>
+                <p className="font-bold">{formatNumber(analytics.maxDrawdown)} $ ({formatNumber(analytics.maxDrawdownPct)}%)</p>
+              </div>
+              <div className="bg-dark-800 rounded-xl p-3">
+                <p className="text-slate-500 mb-1">عائد على الرصيد الابتدائي</p>
+                <p className={`font-bold ${(analytics.returnOnStartingPct ?? 0) >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>{formatNumber(analytics.returnOnStartingPct)}%</p>
+              </div>
+              <div className="bg-dark-800 rounded-xl p-3">
+                <p className="text-slate-500 mb-1">أطول سلسلة فوز / خسارة</p>
+                <p className="font-bold">{analytics.longestWinStreak} / {analytics.longestLossStreak}</p>
+              </div>
+              <div className="bg-dark-800 rounded-xl p-3">
+                <p className="text-slate-500 mb-1">السلسلة الحالية</p>
+                <p className="font-bold">
+                  {analytics.currentStreak.kind === 'win' ? `فوز × ${analytics.currentStreak.length}` :
+                   analytics.currentStreak.kind === 'loss' ? `خسارة × ${analytics.currentStreak.length}` : '—'}
+                </p>
+              </div>
+            </div>
+            {equityValues.length > 1 && (
+              <div className="mt-4">
+                <p className="text-[11px] text-slate-500 mb-1">منحنى رأس المال المحقق (بعد كل صفقة مغلقة)</p>
+                <svg viewBox="0 0 100 36" className="h-20 w-full rounded-xl bg-dark-950/60" role="img"
+                  aria-label={`منحنى رأس المال التجريبي من ${equityValues[0]} إلى ${equityValues[equityValues.length - 1]} دولار`}>
+                  <polyline points={equityPoints} fill="none"
+                    stroke={equityValues[equityValues.length - 1] >= equityValues[0] ? '#10b981' : '#ef4444'}
+                    strokeWidth="1.8" vectorEffect="non-scaling-stroke" />
+                </svg>
+              </div>
+            )}
+            <div className="mt-4 overflow-x-auto">
+              <table className="w-full text-xs text-center">
+                <thead>
+                  <tr className="text-slate-500">
+                    <th className="p-1 text-right">الرمز</th><th className="p-1">صفقات</th>
+                    <th className="p-1">فوز %</th><th className="p-1">إجمالي الربح/الخسارة</th><th className="p-1">توقع الصفقة</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {analytics.bySymbol.map((row) => (
+                    <tr key={row.symbol} className="border-t border-dark-700">
+                      <td className="p-1 text-right font-bold">{row.symbol}</td>
+                      <td className="p-1">{row.trades}</td>
+                      <td className="p-1">{formatNumber(row.winRatePct, 1)}</td>
+                      <td className={`p-1 font-bold ${row.totalPnl >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>{formatNumber(row.totalPnl)} $</td>
+                      <td className="p-1">{formatNumber(row.expectancy)} $</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+              <p className="text-[11px] text-slate-600 mt-2">
+                Long: {analytics.bySide.long.trades} صفقة ({formatNumber(analytics.bySide.long.totalPnl)} $) ·
+                Short: {analytics.bySide.short.trades} صفقة ({formatNumber(analytics.bySide.short.totalPnl)} $).
+                أداء تجريبي تاريخي، لا يضمن أي نتيجة مستقبلية.
+              </p>
+            </div>
+          </>
+        )}
+      </div>
 
       <div className="card">
         <h3 className="font-bold mb-2">حاسبة حجم الصفقة بالمخاطرة</h3>
@@ -382,7 +476,7 @@ export function PaperSection() {
               </tr>
             </thead>
             <tbody>
-              {[...openPositions, ...closedPositions].map((p) => (
+              {[...openPositions, ...closedPositions.slice(0, 30)].map((p) => (
                 <tr key={p.id} className={`border-b border-dark-800 last:border-0 ${p.status === 'closed' ? 'opacity-50' : ''}`}>
                   <td className="py-2 px-2 font-bold">{p.symbol}</td>
                   <td className={`py-2 px-2 font-semibold ${p.side === 'long' ? 'text-emerald-400' : 'text-red-400'}`}>{p.side === 'long' ? 'Long' : 'Short'}</td>
