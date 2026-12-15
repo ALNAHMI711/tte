@@ -20,6 +20,7 @@ const LiveSection = lazy(() => import('./sections/LiveSection').then((m) => ({ d
 const AuditSection = lazy(() => import('./sections/AuditSection').then((m) => ({ default: m.AuditSection })));
 const SecuritySection = lazy(() => import('./sections/SecuritySection').then((m) => ({ default: m.SecuritySection })));
 const GithubSection = lazy(() => import('./sections/GithubSection').then((m) => ({ default: m.GithubSection })));
+const LearningSection = lazy(() => import('./sections/LearningSection').then((m) => ({ default: m.LearningSection })));
 
 function SectionRenderer({ id }: { id: string }) {
   switch (id) {
@@ -34,6 +35,7 @@ function SectionRenderer({ id }: { id: string }) {
     case 'audit': return <AuditSection />;
     case 'security': return <SecuritySection />;
     case 'github': return <GithubSection />;
+    case 'learn': return <LearningSection />;
     case 'home':
     default: return <HomeSection />;
   }
