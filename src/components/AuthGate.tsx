@@ -1,10 +1,84 @@
 import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
 import type { Session } from '@supabase/supabase-js';
 import { Lock, LogIn, ShieldAlert } from 'lucide-react';
-import { isSupabaseConfigured, supabase } from '../lib/supabase';
+import { isSupabaseConfigured, supabase, supabaseConfig } from '../lib/supabase';
+import { logAudit } from '../lib/helpers';
 
 function isAdminSession(session: Session | null): boolean {
   return session?.user.app_metadata?.role === 'admin';
+}
+
+const DEFAULT_IDLE_TIMEOUT_MINUTES = 30;
+
+function clampIdleTimeout(value: unknown): number {
+  const minutes = typeof value === 'number' ? value : Number(value);
+  if (!Number.isFinite(minutes)) return DEFAULT_IDLE_TIMEOUT_MINUTES;
+  return Math.min(1440, Math.max(5, Math.round(minutes)));
+}
+
+/**
+ * Enforces the operator-configured idle timeout in the browser. This is a
+ * local safety lock, not a substitute for Supabase session/token policies.
+ */
+function IdleSessionGuard({ children }: { children: ReactNode }) {
+  const [timeoutMinutes, setTimeoutMinutes] = useState(DEFAULT_IDLE_TIMEOUT_MINUTES);
+
+  useEffect(() => {
+    let cancelled = false;
+    supabase
+      .from('security_settings')
+      .select('session_timeout_minutes')
+      .eq('id', 1)
+      .maybeSingle()
+      .then(({ data }) => {
+        if (!cancelled && data) {
+          setTimeoutMinutes(clampIdleTimeout(data.session_timeout_minutes));
+        }
+      });
+
+    const channel = supabase
+      .channel(`security-settings-timeout-${Math.random().toString(36).slice(2)}`)
+      .on(
+        'postgres_changes',
+        { event: 'UPDATE', schema: 'public', table: 'security_settings', filter: 'id=eq.1' },
+        (payload) => {
+          const next = payload.new as { session_timeout_minutes?: unknown };
+          setTimeoutMinutes(clampIdleTimeout(next.session_timeout_minutes));
+        },
+      )
+      .subscribe();
+
+    return () => {
+      cancelled = true;
+      supabase.removeChannel(channel);
+    };
+  }, []);
+
+  useEffect(() => {
+    let lastActivity = Date.now();
+    let signingOut = false;
+    const markActivity = () => { lastActivity = Date.now(); };
+    const events: (keyof WindowEventMap)[] = ['pointerdown', 'keydown', 'touchstart'];
+    events.forEach((event) => window.addEventListener(event, markActivity, { passive: true }));
+
+    const timer = window.setInterval(async () => {
+      if (signingOut || Date.now() - lastActivity < timeoutMinutes * 60_000) return;
+      signingOut = true;
+      await logAudit(
+        'security',
+        `تم تسجيل الخروج تلقائيًا بعد ${timeoutMinutes} دقيقة من عدم النشاط`,
+        'warning',
+      ).catch(() => {});
+      await supabase.auth.signOut();
+    }, 15_000);
+
+    return () => {
+      window.clearInterval(timer);
+      events.forEach((event) => window.removeEventListener(event, markActivity));
+    };
+  }, [timeoutMinutes]);
+
+  return <>{children}</>;
 }
 
 export function AuthGate({ children }: { children: ReactNode }) {
@@ -65,6 +139,13 @@ export function AuthGate({ children }: { children: ReactNode }) {
             <code dir="ltr"> VITE_SUPABASE_ANON_KEY</code> وأعد تشغيل التطبيق.
             لا تضع مفتاح Service Role أو مفاتيح منصات التداول في ملف الواجهة.
           </p>
+          {supabaseConfig.errors.length > 0 && (
+            <ul className="mt-4 space-y-2 text-right text-sm text-red-300" role="alert">
+              {supabaseConfig.errors.map((configError) => (
+                <li key={configError}>• {configError}</li>
+              ))}
+            </ul>
+          )}
         </div>
       </main>
     );
@@ -73,7 +154,7 @@ export function AuthGate({ children }: { children: ReactNode }) {
   if (loading) {
     return (
       <main className="min-h-screen flex items-center justify-center p-4">
-        <p className="text-slate-400">جارٍ التحقق من جلسة الدخول…</p>
+        <p className="text-slate-400" role="status" aria-live="polite">جارٍ التحقق من جلسة الدخول…</p>
       </main>
     );
   }
@@ -115,7 +196,7 @@ export function AuthGate({ children }: { children: ReactNode }) {
             required
           />
 
-          {error && <p className="text-sm text-red-400 mb-3">{error}</p>}
+          {error && <p className="text-sm text-red-400 mb-3" role="alert">{error}</p>}
           <button className="btn-primary w-full justify-center" type="submit" disabled={busy}>
             <LogIn size={16} />
             {busy ? 'جارٍ الدخول…' : 'تسجيل الدخول'}
@@ -143,5 +224,5 @@ export function AuthGate({ children }: { children: ReactNode }) {
     );
   }
 
-  return <>{children}</>;
+  return <IdleSessionGuard>{children}</IdleSessionGuard>;
 }

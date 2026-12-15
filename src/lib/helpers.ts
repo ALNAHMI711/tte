@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import type { Alert, AuditLog, MarketDataResponse, SystemState } from './types';
-import { supabase } from './supabase';
+import { supabase, supabaseConfig } from './supabase';
+import { fetchWithTimeout } from './http';
 
 export async function logAudit(
   category: string,
@@ -73,7 +74,9 @@ export function useUnreadAlerts() {
 }
 
 export function formatDateTime(iso: string): string {
-  return new Date(iso).toLocaleString('ar', {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return '—';
+  return date.toLocaleString('ar', {
     dateStyle: 'medium',
     timeStyle: 'short',
     numberingSystem: 'latn',
@@ -81,7 +84,7 @@ export function formatDateTime(iso: string): string {
 }
 
 export function formatNumber(n: number | null | undefined, digits = 2): string {
-  if (n === null || n === undefined) return '—';
+  if (n === null || n === undefined || !Number.isFinite(n)) return '—';
   return n.toLocaleString('en-US', {
     minimumFractionDigits: digits,
     maximumFractionDigits: digits,
@@ -128,13 +131,13 @@ export async function fetchMarketData(
 
   const params = new URLSearchParams({ timeframe, limit: String(limit) });
   if (symbol) params.set('symbol', symbol);
-  const response = await fetch(
-    `${import.meta.env.VITE_SUPABASE_URL}/functions/v1/market-data?${params}`,
+  const response = await fetchWithTimeout(
+    `${supabaseConfig.url}/functions/v1/market-data?${params}`,
     {
       method: symbol ? 'GET' : 'POST',
       headers: {
         Authorization: `Bearer ${token}`,
-        apikey: import.meta.env.VITE_SUPABASE_ANON_KEY,
+        apikey: supabaseConfig.anonKey,
       },
     },
   );
@@ -149,11 +152,34 @@ export async function fetchMarketData(
 // the automatic circuit breaker working while the authenticated console is open.
 export function useMarketHeartbeat(intervalMs = 60_000) {
   useEffect(() => {
-    const beat = () => {
-      fetchMarketData().catch(() => {});
+    let cancelled = false;
+    let inFlight = false;
+
+    const beat = async () => {
+      // Avoid overlapping requests and do not spend API quota while the
+      // operator tab is hidden. A fresh beat runs when it becomes visible.
+      if (cancelled || inFlight || document.visibilityState !== 'visible') return;
+      inFlight = true;
+      try {
+        await fetchMarketData();
+      } catch {
+        // The visible sections surface their own errors; heartbeat is silent.
+      } finally {
+        inFlight = false;
+      }
     };
-    beat();
-    const timer = window.setInterval(beat, intervalMs);
-    return () => window.clearInterval(timer);
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') void beat();
+    };
+
+    void beat();
+    const timer = window.setInterval(() => void beat(), intervalMs);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
   }, [intervalMs]);
 }

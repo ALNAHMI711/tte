@@ -75,7 +75,7 @@ function SecurityContent() {
     setTimeout(() => setSaved(false), 2000);
   };
 
-  if (!settings) return <div className="text-slate-400">جارٍ التحميل…</div>;
+  if (!settings) return <div className="text-slate-400" role="status" aria-live="polite">جارٍ التحميل…</div>;
 
   return (
     <div className="space-y-6">
@@ -83,19 +83,26 @@ function SecurityContent() {
         <h3 className="font-bold mb-4 flex items-center gap-2"><Lock size={18} className="text-emerald-400" /> إعدادات الأمان والصلاحيات</h3>
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           <div>
-            <label className="label">مدة انتهاء الجلسة (دقائق)</label>
+            <label className="label" htmlFor="security-session-timeout">مهلة عدم النشاط قبل تسجيل الخروج (دقائق)</label>
             <input
+              id="security-session-timeout"
               className="input"
               type="number"
+              min="5"
+              max="1440"
+              step="1"
               value={settings.session_timeout_minutes}
               onChange={(e) => setSettings({ ...settings, session_timeout_minutes: Number(e.target.value) })}
             />
           </div>
           <div>
-            <label className="label">قائمة IP المسموحة (مفصولة بفواصل — فارغة = الجميع)</label>
-            <input className="input" placeholder="203.0.113.5, 198.51.100.7" value={ipInput} onChange={(e) => setIpInput(e.target.value)} />
+            <label className="label" htmlFor="security-ip-allowlist">قائمة IP المسموحة (غير مفعّلة بعد)</label>
+            <input id="security-ip-allowlist" className="input opacity-60" placeholder="203.0.113.5, 198.51.100.7" value={ipInput} onChange={(e) => setIpInput(e.target.value)} disabled aria-describedby="security-ip-note" />
           </div>
         </div>
+        <p id="security-ip-note" className="text-xs text-amber-300 mt-3">
+          قائمة IP محفوظة كإعداد مستقبلي فقط ولا تُفرض حاليًا؛ فرضها يحتاج بوابة خادم/شبكة موثوقة، لذلك عطّلنا تحريرها حتى لا توحي بحماية غير موجودة.
+        </p>
         <div className="space-y-3 mt-5">
           <label className="flex items-center gap-2 text-sm cursor-pointer">
             <input
@@ -104,7 +111,7 @@ function SecurityContent() {
               onChange={(e) => setSettings({ ...settings, require_admin_pin: e.target.checked })}
               className="accent-emerald-500"
             />
-            طلب رمز تحقق إضافي للأقسام الحساسة
+            طلب رمز تحقق إضافي للأقسام الحساسة (يُفرض عند فتح القسم)
           </label>
           <label className="flex items-center gap-2 text-sm cursor-pointer">
             <input
@@ -112,18 +119,26 @@ function SecurityContent() {
               checked={settings.two_fa_enabled}
               onChange={(e) => setSettings({ ...settings, two_fa_enabled: e.target.checked })}
               className="accent-emerald-500"
+              disabled
+              aria-describedby="security-2fa-note"
             />
-            تفعيل التحقق بخطوتين للدخول الرئيسي
+            التحقق بخطوتين للدخول الرئيسي (غير مفعّل بعد)
           </label>
         </div>
+        <p id="security-2fa-note" className="text-xs text-amber-300 mt-2">
+          لا تعتمد على هذا الخيار حاليًا؛ تفعيل MFA الحقيقي يحتاج إعداد Supabase Auth MFA وتسجيل عامل تحقق واختبار تحدي الدخول.
+        </p>
         <div className="mt-5 pt-4 border-t border-dark-700">
           <h4 className="font-bold text-sm mb-3">الإشعارات الخارجية (Webhook)</h4>
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             <div>
-              <label className="label">عنوان Webhook (HTTPS فقط)</label>
+              <label className="label" htmlFor="security-webhook-url">عنوان Webhook (HTTPS فقط)</label>
               <input
+                id="security-webhook-url"
                 className="input"
                 type="url"
+                dir="ltr"
+                autoComplete="off"
                 placeholder="https://hooks.example.com/xxx"
                 value={webhookUrl}
                 onChange={(e) => setWebhookUrl(e.target.value)}
@@ -148,7 +163,7 @@ function SecurityContent() {
             <Save size={16} />
             حفظ الإعدادات
           </button>
-          {saved && <span className="text-sm text-emerald-400">تم الحفظ بنجاح</span>}
+          {saved && <span className="text-sm text-emerald-400" role="status">تم الحفظ بنجاح</span>}
         </div>
       </div>
 

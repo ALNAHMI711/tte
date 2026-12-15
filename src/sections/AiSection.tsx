@@ -4,6 +4,12 @@ import { supabase } from '../lib/supabase';
 import type { AiSignal, PaperAccount, Strategy } from '../lib/types';
 import { fetchMarketData, formatDateTime, formatNumber, logAudit, useSystemState } from '../lib/helpers';
 import { evaluateSignal } from '../lib/trading';
+import {
+  emaSeries,
+  lastValue,
+  stochasticSeries,
+  summarizeCandles,
+} from '../lib/indicators';
 
 const DIRECTION_LABEL: Record<AiSignal['direction'], string> = {
   long: 'شراء (Long)',
@@ -53,7 +59,16 @@ export function AiSection() {
       const symbol = marketRes.data?.[0]?.symbol ?? 'BTCUSDT';
       const timeframe = marketRes.data?.[0]?.timeframe ?? '1h';
       const market = await fetchMarketData(symbol, timeframe, 120);
-      const evaluation = evaluateSignal(market.price, market.indicators);
+      const closedCandles = (market.klines ?? []).slice(0, -1);
+      const closes = closedCandles.map((candle) => candle.close);
+      const summary = summarizeCandles(closedCandles);
+      const evaluation = evaluateSignal(market.price, {
+        ...market.indicators,
+        ema9: lastValue(emaSeries(closes, 9)),
+        ema21: lastValue(emaSeries(closes, 21)),
+        stochastic_k: lastValue(stochasticSeries(closedCandles).k),
+        volume_ratio: summary.volumeRatio,
+      });
       const { direction, confidence } = evaluation;
 
       const { data: created, error } = await supabase
@@ -156,7 +171,7 @@ export function AiSection() {
       <div className="card flex flex-wrap items-center justify-between gap-3">
         <div>
           <h3 className="font-bold flex items-center gap-2"><BrainCircuit size={18} className="text-emerald-400" /> محرك الإشارات</h3>
-          <p className="text-xs text-slate-500 mt-1">الإشارة تُحسب من مؤشرات السوق الفعلية وتقترح فقط — القرار النهائي دائمًا لمحرك المخاطر.</p>
+          <p className="text-xs text-slate-500 mt-1">الإشارة تُحسب من SMA وEMA وRSI وMACD وبولينجر وStochastic والحجم على شموع مغلقة، وتقترح فقط — القرار النهائي دائمًا لمحرك المخاطر.</p>
         </div>
         <button className="btn-primary" onClick={generateSignal} disabled={busy}>
           <RefreshCw size={16} />

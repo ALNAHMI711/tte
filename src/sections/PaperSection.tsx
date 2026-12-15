@@ -1,9 +1,10 @@
 import { useEffect, useState } from 'react';
-import { Bot, TrendingUp, TrendingDown } from 'lucide-react';
+import { Bot, RefreshCw, TrendingUp, TrendingDown } from 'lucide-react';
 import { supabase } from '../lib/supabase';
 import type { PaperAccount, PaperPosition } from '../lib/types';
 import { fetchMarketData, formatNumber, logAudit } from '../lib/helpers';
 import { calculatePaperPnl, isValidSymbol, normalizeSymbol } from '../lib/trading';
+import { calculatePositionSize } from '../lib/strategyEngine';
 
 export function PaperSection() {
   const [account, setAccount] = useState<PaperAccount | null>(null);
@@ -12,6 +13,12 @@ export function PaperSection() {
   const [side, setSide] = useState<'long' | 'short'>('long');
   const [size, setSize] = useState('500');
   const [busy, setBusy] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const [message, setMessage] = useState('');
+  const [errorMessage, setErrorMessage] = useState('');
+  const [riskPct, setRiskPct] = useState('1');
+  const [entryPriceInput, setEntryPriceInput] = useState('');
+  const [stopPriceInput, setStopPriceInput] = useState('');
 
   const load = () => {
     supabase.from('paper_accounts').select('*').eq('id', 1).maybeSingle().then(({ data }) => data && setAccount(data as PaperAccount));
@@ -119,6 +126,50 @@ export function PaperSection() {
       setBusy(false);
     }
   };
+  const refreshOpenPositions = async () => {
+    const open = positions.filter((position) => position.status === 'open');
+    if (!account || open.length === 0) {
+      setMessage('لا توجد صفقات مفتوحة لتحديث أسعارها.');
+      return;
+    }
+    setRefreshing(true);
+    setMessage('');
+    setErrorMessage('');
+    try {
+      const symbols = [...new Set(open.map((position) => position.symbol))];
+      const prices = new Map<string, number>();
+      await Promise.all(symbols.map(async (item) => {
+        const market = await fetchMarketData(item, '1h');
+        if (!market.price || market.price <= 0) throw new Error(`تعذر جلب سعر ${item}.`);
+        prices.set(item, market.price);
+      }));
+
+      let openPnl = 0;
+      for (const position of open) {
+        const price = prices.get(position.symbol)!;
+        const positionPnl = calculatePaperPnl(position.side, position.quantity, position.entry_price, price);
+        openPnl += positionPnl;
+        const { error } = await supabase
+          .from('paper_positions')
+          .update({ current_price: price, pnl: positionPnl })
+          .eq('id', position.id)
+          .eq('status', 'open');
+        if (error) throw new Error(error.message);
+      }
+      const { error: accountError } = await supabase
+        .from('paper_accounts')
+        .update({ equity: account.balance + openPnl, updated_at: new Date().toISOString() })
+        .eq('id', 1);
+      if (accountError) throw new Error(accountError.message);
+      setMessage(`تم تحديث ${open.length} صفقة مفتوحة. الربح/الخسارة غير المحققة: ${openPnl >= 0 ? '+' : ''}${openPnl.toFixed(2)}$.`);
+      load();
+    } catch (error) {
+      setErrorMessage(error instanceof Error ? error.message : 'تعذر تحديث أسعار الصفقات المفتوحة.');
+    } finally {
+      setRefreshing(false);
+    }
+  };
+
   const reset = async () => {
     if (!confirm('إعادة تعيين الحساب التجريبي إلى 100,000$؟ ستُحذف الصفقات المفتوحة.')) return;
     await supabase.from('paper_accounts').update({ starting_balance: 100000, balance: 100000, equity: 100000, updated_at: new Date().toISOString() }).eq('id', 1);
@@ -130,6 +181,19 @@ export function PaperSection() {
   const openPositions = positions.filter((p) => p.status === 'open');
   const closedPositions = positions.filter((p) => p.status === 'closed');
   const pnl = account ? account.equity - account.starting_balance : 0;
+  const openExposure = openPositions.reduce((sum, position) => sum + position.quantity, 0);
+  const availableBalance = account ? Math.max(0, account.balance - openExposure) : 0;
+  const unrealizedPnl = openPositions.reduce((sum, position) => sum + position.pnl, 0);
+  const realizedPnl = closedPositions.reduce((sum, position) => sum + position.pnl, 0);
+  const closedWinRate = closedPositions.length
+    ? (closedPositions.filter((position) => position.pnl > 0).length / closedPositions.length) * 100
+    : null;
+  const positionSize = calculatePositionSize(
+    account?.balance ?? 0,
+    Number(riskPct),
+    Number(entryPriceInput),
+    Number(stopPriceInput),
+  );
 
   return (
     <div className="space-y-6">
@@ -155,23 +219,69 @@ export function PaperSection() {
         </div>
       </div>
 
+      <div className="grid grid-cols-2 md:grid-cols-4 gap-4 text-center text-xs">
+        <div className="card"><p className="label">التعرض المفتوح</p><p className="text-lg font-bold">{formatNumber(openExposure)} $</p></div>
+        <div className="card"><p className="label">المتاح لصفقات جديدة</p><p className="text-lg font-bold">{formatNumber(availableBalance)} $</p></div>
+        <div className="card"><p className="label">غير محقق / محقق</p><p className="text-lg font-bold">{formatNumber(unrealizedPnl)} / {formatNumber(realizedPnl)} $</p></div>
+        <div className="card"><p className="label">نسبة فوز الصفقات المغلقة</p><p className="text-lg font-bold">{closedWinRate === null ? '—' : `${formatNumber(closedWinRate, 1)}%`}</p></div>
+      </div>
+
+      {message && <p className="rounded-xl border border-emerald-600/30 bg-emerald-500/10 px-3 py-2 text-sm text-emerald-300" role="status">{message}</p>}
+      {errorMessage && <p className="rounded-xl border border-red-600/30 bg-red-500/10 px-3 py-2 text-sm text-red-300" role="alert">{errorMessage}</p>}
+
+      <div className="card">
+        <h3 className="font-bold mb-2">حاسبة حجم الصفقة بالمخاطرة</h3>
+        <p className="text-xs text-slate-500 mb-4">تحسب الحجم من المسافة إلى وقف الخسارة. مثال: مخاطرة 1% من الحساب تعني أن ضرب الوقف يخسر نحو 1% قبل الرسوم والانزلاق.</p>
+        <div className="grid grid-cols-1 md:grid-cols-4 gap-4 items-end">
+          <div>
+            <label className="label" htmlFor="paper-risk-pct">المخاطرة من الحساب %</label>
+            <input id="paper-risk-pct" className="input" type="number" min="0.01" max="10" step="0.1" value={riskPct} onChange={(e) => setRiskPct(e.target.value)} />
+          </div>
+          <div>
+            <label className="label" htmlFor="paper-entry-price">سعر الدخول المخطط</label>
+            <input id="paper-entry-price" className="input" type="number" min="0" step="any" value={entryPriceInput} onChange={(e) => setEntryPriceInput(e.target.value)} />
+          </div>
+          <div>
+            <label className="label" htmlFor="paper-stop-price">سعر وقف الخسارة</label>
+            <input id="paper-stop-price" className="input" type="number" min="0" step="any" value={stopPriceInput} onChange={(e) => setStopPriceInput(e.target.value)} />
+          </div>
+          <button
+            type="button"
+            className="btn-ghost"
+            disabled={positionSize.errors.length > 0}
+            onClick={() => setSize(String(Math.round(positionSize.notional * 100) / 100))}
+          >
+            استخدام الحجم المحسوب
+          </button>
+        </div>
+        {positionSize.errors.length === 0 ? (
+          <p className="text-sm text-slate-300 mt-3">
+            مبلغ المخاطرة <b>{formatNumber(positionSize.riskAmount)} $</b> · الكمية <b dir="ltr">{positionSize.quantity}</b> ·
+            الحجم الاسمي <b>{formatNumber(positionSize.notional)} $</b> · مسافة الوقف <b>{formatNumber(positionSize.stopDistancePct, 3)}%</b>
+            {positionSize.notional > availableBalance && <span className="text-amber-300"> — الحجم أكبر من المتاح حاليًا، خفّض المخاطرة أو أغلق تعرضًا قائمًا.</span>}
+          </p>
+        ) : (
+          <p className="text-xs text-slate-500 mt-3">أدخل سعر الدخول والوقف لعرض الحجم الآمن نسبيًا.</p>
+        )}
+      </div>
+
       <div className="card">
         <h3 className="font-bold mb-4 flex items-center gap-2"><Bot size={18} className="text-emerald-400" /> فتح صفقة تجريبية</h3>
         <div className="grid grid-cols-1 md:grid-cols-4 gap-4 items-end">
           <div>
-            <label className="label">الرمز</label>
-            <input className="input" value={symbol} onChange={(e) => setSymbol(e.target.value.toUpperCase())} />
+            <label className="label" htmlFor="paper-symbol">الرمز</label>
+            <input id="paper-symbol" className="input" dir="ltr" value={symbol} onChange={(e) => setSymbol(e.target.value.toUpperCase())} />
           </div>
           <div>
-            <label className="label">الاتجاه</label>
-            <select className="input" value={side} onChange={(e) => setSide(e.target.value as 'long' | 'short')}>
+            <label className="label" htmlFor="paper-side">الاتجاه</label>
+            <select id="paper-side" className="input" value={side} onChange={(e) => setSide(e.target.value as 'long' | 'short')}>
               <option value="long">شراء (Long)</option>
               <option value="short">بيع (Short)</option>
             </select>
           </div>
           <div>
-            <label className="label">الحجم ($)</label>
-            <input className="input" type="number" value={size} onChange={(e) => setSize(e.target.value)} />
+            <label className="label" htmlFor="paper-size">الحجم ($)</label>
+            <input id="paper-size" className="input" type="number" min="0" step="any" value={size} onChange={(e) => setSize(e.target.value)} />
           </div>
           <button className="btn-primary" onClick={openPosition} disabled={busy}>{busy ? "جارٍ جلب السعر…" : "فتح الصفقة"}</button>
         </div>
@@ -180,7 +290,13 @@ export function PaperSection() {
       <div className="card overflow-x-auto">
         <div className="flex items-center justify-between mb-4">
           <h3 className="font-bold">الصفقات</h3>
-          <button className="btn-ghost text-xs" onClick={reset}>إعادة تعيين الحساب</button>
+          <div className="flex gap-2">
+            <button type="button" className="btn-ghost text-xs" onClick={refreshOpenPositions} disabled={refreshing || openPositions.length === 0}>
+              <RefreshCw size={14} aria-hidden="true" />
+              {refreshing ? 'جارٍ التحديث…' : 'تحديث الأسعار'}
+            </button>
+            <button type="button" className="btn-ghost text-xs" onClick={reset}>إعادة تعيين الحساب</button>
+          </div>
         </div>
         {positions.length === 0 ? (
           <p className="text-sm text-slate-500">لا صفقات بعد.</p>
@@ -191,7 +307,9 @@ export function PaperSection() {
                 <th className="text-right pb-2 px-2">الرمز</th>
                 <th className="text-right pb-2 px-2">الاتجاه</th>
                 <th className="text-right pb-2 px-2">الحجم</th>
+                <th className="text-right pb-2 px-2">الدخول</th>
                 <th className="text-right pb-2 px-2">السعر الحالي</th>
+                <th className="text-right pb-2 px-2">العائد %</th>
                 <th className="text-right pb-2 px-2">الربح/الخسارة</th>
                 <th className="text-right pb-2 px-2">الحالة</th>
                 <th className="pb-2"></th>
@@ -203,7 +321,9 @@ export function PaperSection() {
                   <td className="py-2 px-2 font-bold">{p.symbol}</td>
                   <td className={`py-2 px-2 font-semibold ${p.side === 'long' ? 'text-emerald-400' : 'text-red-400'}`}>{p.side === 'long' ? 'Long' : 'Short'}</td>
                   <td className="py-2 px-2">{formatNumber(p.quantity)} $</td>
+                  <td className="py-2 px-2">{formatNumber(p.entry_price)}</td>
                   <td className="py-2 px-2">{formatNumber(p.current_price)}</td>
+                  <td className={`py-2 px-2 font-semibold ${p.pnl >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>{p.quantity > 0 ? `${formatNumber((p.pnl / p.quantity) * 100)}%` : '—'}</td>
                   <td className={`py-2 px-2 font-bold ${p.pnl >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>{p.pnl >= 0 ? '+' : ''}{formatNumber(p.pnl)} $</td>
                   <td className="py-2 px-2">
                     <span className={`badge ${p.status === 'open' ? 'bg-sky-500/15 text-sky-400' : 'bg-slate-500/15 text-slate-400'}`}>

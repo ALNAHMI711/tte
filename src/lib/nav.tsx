@@ -35,3 +35,16 @@ export const NAV_ITEMS: NavItem[] = [
   { id: 'security', label: 'إعدادات الأمان', icon: <Lock size={18} />, sensitive: true },
   { id: 'github', label: 'تحديثات GitHub', icon: <Github size={18} /> },
 ];
+
+
+const NAV_IDS = new Set(NAV_ITEMS.map((item) => item.id));
+
+/** Hash routes keep deep links working on static hosts such as GitHub Pages. */
+export function sectionFromHash(hash: string): string {
+  const candidate = hash.replace(/^#\/?/, '').split(/[/?#]/)[0];
+  return NAV_IDS.has(candidate) ? candidate : 'home';
+}
+
+export function hashForSection(id: string): string {
+  return `#/${NAV_IDS.has(id) ? id : 'home'}`;
+}

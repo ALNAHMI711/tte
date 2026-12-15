@@ -112,6 +112,23 @@ export interface Strategy {
     data_points?: number;
     symbol?: string;
     timeframe?: string;
+    strategy_kind?: string;
+    buy_hold_return_pct?: number;
+    alpha_pct?: number;
+    expectancy_pct?: number;
+    average_win_pct?: number;
+    average_loss_pct?: number;
+    exposure_pct?: number;
+    sharpe_ratio?: number | null;
+    equity_curve?: number[];
+    trades?: {
+      entryIndex: number;
+      exitIndex: number;
+      entryPrice: number;
+      exitPrice: number;
+      returnPct: number;
+      reason: string;
+    }[];
   } | null;
   approved: boolean;
   auto_copy: boolean;

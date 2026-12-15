@@ -1,6 +1,7 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import { ShieldCheck, Lock, KeyRound } from 'lucide-react';
-import { supabase } from '../lib/supabase';
+import { supabase, supabaseConfig } from '../lib/supabase';
+import { fetchWithTimeout } from '../lib/http';
 import { logAudit } from '../lib/helpers';
 
 interface SensitiveGateProps {
@@ -17,7 +18,7 @@ export async function callAdminPin(payload: {
   const { data: sessionData } = await supabase.auth.getSession();
   const token = sessionData?.session?.access_token;
   if (!token) return { ok: false, error: 'انتهت جلسة الدخول. سجّل الدخول مرة أخرى.' };
-  const response = await fetch(`${import.meta.env.VITE_SUPABASE_URL}/functions/v1/admin-pin`, {
+  const response = await fetchWithTimeout(`${supabaseConfig.url}/functions/v1/admin-pin`, {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${token}`,
@@ -43,16 +44,39 @@ export function SensitiveGate({ children, sectionName }: SensitiveGateProps) {
   const [busy, setBusy] = useState(false);
   const [setupRequired, setSetupRequired] = useState(false);
   const [confirmPin, setConfirmPin] = useState('');
+  const [pinRequirement, setPinRequirement] = useState<'loading' | 'required' | 'disabled'>('loading');
 
   useEffect(() => {
-    callAdminPin({ action: 'status' })
-      .then((result) => {
-        if (result.setupRequired) setSetupRequired(true);
-      })
-      .catch(() => {});
+    let cancelled = false;
+    // Fail closed: only an explicit false in security_settings disables the
+    // extra PIN. A failed settings/status request keeps the gate in place.
+    Promise.all([
+      supabase
+        .from('security_settings')
+        .select('require_admin_pin')
+        .eq('id', 1)
+        .maybeSingle(),
+      callAdminPin({ action: 'status' }).catch(() => null),
+    ]).then(([{ data, error }, status]) => {
+      if (cancelled) return;
+      if (!error && data?.require_admin_pin === false) {
+        setPinRequirement('disabled');
+        return;
+      }
+      setPinRequirement('required');
+      if (status?.setupRequired) setSetupRequired(true);
+    });
+    return () => { cancelled = true; };
   }, []);
 
-  if (unlocked) return <>{children}</>;
+  if (pinRequirement === 'loading') {
+    return (
+      <div className="card max-w-md mx-auto mt-10 text-center text-slate-400" role="status" aria-live="polite">
+        جارٍ التحقق من إعدادات الأمان…
+      </div>
+    );
+  }
+  if (unlocked || pinRequirement === 'disabled') return <>{children}</>;
 
   const verify = async () => {
     setBusy(true);
@@ -105,9 +129,14 @@ export function SensitiveGate({ children, sectionName }: SensitiveGateProps) {
         <p className="text-sm text-slate-400 mb-5">
           للوصول إلى «{sectionName}» أدخل رمز الدخول الإداري. يتم التحقق على الخادم، وكل محاولة تُسجَّل في سجل التدقيق.
         </p>
+        <label className="sr-only" htmlFor="sensitive-gate-pin">
+          {setupRequired ? 'رمز إداري جديد' : 'الرمز الإداري'}
+        </label>
         <input
+          id="sensitive-gate-pin"
           className="input text-center tracking-[0.5em] font-bold text-lg mb-3"
           type="password"
+          autoComplete={setupRequired ? 'new-password' : 'current-password'}
           inputMode="numeric"
           placeholder={setupRequired ? "رمز جديد" : "••••"}
           value={pin}
@@ -115,17 +144,22 @@ export function SensitiveGate({ children, sectionName }: SensitiveGateProps) {
           onKeyDown={(e) => e.key === 'Enter' && verify()}
         />
         {setupRequired && (
-          <input
+          <>
+            <label className="sr-only" htmlFor="sensitive-gate-pin-confirm">تأكيد الرمز الإداري الجديد</label>
+            <input
+            id="sensitive-gate-pin-confirm"
             className="input text-center tracking-[0.5em] font-bold text-lg mb-3"
             type="password"
+            autoComplete="new-password"
             inputMode="numeric"
             placeholder="تأكيد الرمز"
             value={confirmPin}
             onChange={(e) => setConfirmPin(e.target.value)}
             onKeyDown={(e) => e.key === 'Enter' && verify()}
-          />
+            />
+          </>
         )}
-        {error && <p className="text-sm text-red-400 mb-3">{error}</p>}
+        {error && <p className="text-sm text-red-400 mb-3" role="alert">{error}</p>}
         <button className="btn-primary w-full" onClick={verify} disabled={busy || !pin}>
           <ShieldCheck size={16} />
           {setupRequired ? 'إنشاء الرمز والدخول' : 'تحقق'}
@@ -181,12 +215,12 @@ export function ChangeAdminPin() {
     <div className="card border-amber-600/30">
       <h4 className="font-bold text-sm mb-3">تغيير رمز الدخول الإداري</h4>
       <div className="grid grid-cols-1 md:grid-cols-3 gap-3 mb-3">
-        <input className="input" type="password" inputMode="numeric" placeholder="الرمز الحالي" value={currentPin} onChange={(e) => setCurrentPin(e.target.value)} />
-        <input className="input" type="password" inputMode="numeric" placeholder="الرمز الجديد (4-8 أرقام)" value={newPin} onChange={(e) => setNewPin(e.target.value)} />
-        <input className="input" type="password" inputMode="numeric" placeholder="تأكيد الرمز الجديد" value={confirmPin} onChange={(e) => setConfirmPin(e.target.value)} />
+        <input aria-label="الرمز الحالي" autoComplete="current-password" className="input" type="password" inputMode="numeric" placeholder="الرمز الحالي" value={currentPin} onChange={(e) => setCurrentPin(e.target.value)} />
+        <input aria-label="الرمز الجديد من 4 إلى 8 أرقام" autoComplete="new-password" className="input" type="password" inputMode="numeric" placeholder="الرمز الجديد (4-8 أرقام)" value={newPin} onChange={(e) => setNewPin(e.target.value)} />
+        <input aria-label="تأكيد الرمز الجديد" autoComplete="new-password" className="input" type="password" inputMode="numeric" placeholder="تأكيد الرمز الجديد" value={confirmPin} onChange={(e) => setConfirmPin(e.target.value)} />
       </div>
-      {error && <p className="text-sm text-red-400 mb-2">{error}</p>}
-      {message && <p className="text-sm text-emerald-400 mb-2">{message}</p>}
+      {error && <p className="text-sm text-red-400 mb-2" role="alert">{error}</p>}
+      {message && <p className="text-sm text-emerald-400 mb-2" role="status">{message}</p>}
       <div className="flex gap-2">
         <button className="btn-primary text-xs" onClick={change} disabled={busy || !currentPin || !newPin}>
           حفظ الرمز الجديد

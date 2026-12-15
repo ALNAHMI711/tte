@@ -5,6 +5,10 @@ export interface IndicatorSnapshot {
   macd?: number | null;
   macd_signal?: number | null;
   bollinger?: { upper: number; lower: number; mid: number } | null;
+  ema9?: number | null;
+  ema21?: number | null;
+  stochastic_k?: number | null;
+  volume_ratio?: number | null;
 }
 
 export interface SignalEvaluation {
@@ -102,6 +106,25 @@ export function evaluateSignal(
     } else if (price >= indicators.bollinger.upper) {
       addVote(-0.5, 'السعر عند الحد العلوي لنطاق بولينجر أو أعلى منه.');
     }
+  }
+
+  if (indicators?.ema9 != null && indicators?.ema21 != null) {
+    if (indicators.ema9 > indicators.ema21) {
+      addVote(0.75, 'EMA 9 أعلى من EMA 21، ما يدعم اتجاهًا قصير الأجل صاعدًا.');
+    } else if (indicators.ema9 < indicators.ema21) {
+      addVote(-0.75, 'EMA 9 أدنى من EMA 21، ما يدعم اتجاهًا قصير الأجل هابطًا.');
+    }
+  }
+
+  if (indicators?.stochastic_k != null) {
+    const stochastic = indicators.stochastic_k;
+    if (stochastic <= 20) addVote(0.5, `Stochastic عند ${stochastic.toFixed(1)} قرب منطقة تشبع بيعي.`);
+    else if (stochastic >= 80) addVote(-0.5, `Stochastic عند ${stochastic.toFixed(1)} قرب منطقة تشبع شرائي.`);
+  }
+
+  if (indicators?.volume_ratio != null && indicators.volume_ratio >= 1.5 && score !== 0) {
+    // Volume confirms an existing directional read; it never creates one.
+    addVote(Math.sign(score) * 0.25, `حجم آخر شمعة ${indicators.volume_ratio.toFixed(2)}× المتوسط، ما يؤكد قوة الحركة الحالية.`);
   }
 
   if (votes === 0 || score === 0) {
@@ -214,4 +237,46 @@ export function runSmaBacktest(closes: number[], options: BacktestOptions = {}):
     total_return_pct: Number(((equity - 1) * 100).toFixed(2)),
     final_equity: Number(equity.toFixed(6)),
   };
+}
+
+export interface RiskLimitValues {
+  max_order_size: number;
+  max_exposure: number;
+  max_daily_loss_pct: number;
+  max_slippage_pct: number;
+  max_orders_per_hour: number;
+  circuit_breaker_threshold_pct: number;
+}
+
+/**
+ * Client-side sanity checks for risk settings. Server-side order checks remain
+ * authoritative; these rules stop obviously unsafe/meaningless values (zero,
+ * negative, >100% loss thresholds, fractional order counts) before saving.
+ */
+export function validateRiskLimits(limits: RiskLimitValues): string[] {
+  const errors: string[] = [];
+  const entries = Object.entries(limits) as [keyof RiskLimitValues, number][];
+  if (entries.some(([, value]) => !Number.isFinite(value))) {
+    return ['أدخل قيمًا رقمية صالحة في جميع حدود المخاطر.'];
+  }
+  if (limits.max_order_size <= 0) errors.push('أقصى حجم للصفقة يجب أن يكون أكبر من صفر.');
+  if (limits.max_exposure <= 0) errors.push('أقصى تعرض إجمالي يجب أن يكون أكبر من صفر.');
+  if (limits.max_exposure < limits.max_order_size) {
+    errors.push('أقصى تعرض يجب أن يكون مساويًا لأقصى حجم صفقة أو أكبر منه.');
+  }
+  if (limits.max_daily_loss_pct <= 0 || limits.max_daily_loss_pct > 100) {
+    errors.push('أقصى خسارة يومية يجب أن تكون أكبر من صفر ولا تتجاوز 100%.');
+  }
+  if (limits.max_slippage_pct < 0 || limits.max_slippage_pct > 100) {
+    errors.push('أقصى Slippage يجب أن يكون بين صفر و100%.');
+  }
+  if (!Number.isInteger(limits.max_orders_per_hour) ||
+      limits.max_orders_per_hour < 1 || limits.max_orders_per_hour > 1000) {
+    errors.push('أقصى عدد أوامر في الساعة يجب أن يكون عددًا صحيحًا بين 1 و1000.');
+  }
+  if (limits.circuit_breaker_threshold_pct <= 0 ||
+      limits.circuit_breaker_threshold_pct > 100) {
+    errors.push('عتبة قاطع الدائرة يجب أن تكون أكبر من صفر ولا تتجاوز 100%.');
+  }
+  return errors;
 }
