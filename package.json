@@ -14,7 +14,8 @@
     "@supabase/supabase-js": "^2.45.0",
     "lucide-react": "^0.462.0",
     "react": "^18.3.1",
-    "react-dom": "^18.3.1"
+    "react-dom": "^18.3.1",
+    "trading-signals": "8.4.1"
   },
   "devDependencies": {
     "@types/react": "^18.3.12",

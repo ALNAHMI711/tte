@@ -6,8 +6,15 @@ import {
   smaSeries,
   type CandleLike,
 } from './indicators';
+import {
+  cciSeries,
+  donchianSeries,
+  ichimokuSeries,
+  superTrendSeries,
+} from './advancedIndicators';
 
-export type StrategyKind = 'sma_cross' | 'ema_cross' | 'rsi_reversion' | 'breakout' | 'macd_cross';
+export type StrategyKind = 'sma_cross' | 'ema_cross' | 'rsi_reversion' | 'breakout' | 'macd_cross'
+  | 'supertrend' | 'donchian_breakout' | 'ichimoku_trend' | 'cci_reversion';
 
 export interface StrategyPreset {
   kind: StrategyKind;
@@ -62,6 +69,38 @@ export const STRATEGY_PRESETS: StrategyPreset[] = [
     entryRules: 'عبور MACD فوق خط الإشارة على شمعة مغلقة.',
     exitRules: 'عبور MACD تحت خط الإشارة أو وقف الخسارة/جني الربح.',
     stopLossPct: 2, takeProfitPct: 5, trailingStopPct: 1.25, fastPeriod: 12, slowPeriod: 26,
+  },
+  {
+    kind: 'supertrend',
+    name: 'اتجاه Supertrend',
+    description: 'تتبع نظام الاتجاه بمؤشر Supertrend (ATR × المضاعف)؛ الفترة السريعة هي فترة ATR والبطيئة هي المضاعف.',
+    entryRules: 'انقلاب Supertrend إلى نظام صاعد على شمعة مغلقة.',
+    exitRules: 'انقلاب Supertrend إلى نظام هابط أو وقف الخسارة/جني الربح.',
+    stopLossPct: 2, takeProfitPct: 6, trailingStopPct: 1.5, fastPeriod: 10, slowPeriod: 3,
+  },
+  {
+    kind: 'donchian_breakout',
+    name: 'اختراق دونشيان',
+    description: 'دخول عند إغلاق فوق القناة العليا السابقة وخروج عند كسر القناة السفلى الأقصر.',
+    entryRules: 'إغلاق فوق أعلى قناة دونشيان للفترة السريعة (قبل الشمعة الحالية).',
+    exitRules: 'إغلاق تحت أدنى قناة دونشيان للفترة البطيئة أو وقف الخسارة/جني الربح.',
+    stopLossPct: 2.5, takeProfitPct: 7.5, trailingStopPct: 2, fastPeriod: 20, slowPeriod: 10,
+  },
+  {
+    kind: 'ichimoku_trend',
+    name: 'اتجاه إيشيموكو',
+    description: 'دخول عند إغلاق فوق سحابة إيشيموكو مع خط تحويل فوق خط الأساس.',
+    entryRules: 'عبور الإغلاق فوق أعلى السحابة وخط التحويل فوق خط الأساس.',
+    exitRules: 'إغلاق تحت أدنى السحابة أو وقف الخسارة/جني الربح.',
+    stopLossPct: 2.5, takeProfitPct: 7, trailingStopPct: 2, fastPeriod: 9, slowPeriod: 26,
+  },
+  {
+    kind: 'cci_reversion',
+    name: 'ارتداد CCI',
+    description: 'شراء عودة CCI من تحت ‎-100‎ إلى فوقها، وخروج عند بلوغ ‎+100‎.',
+    entryRules: 'عبور CCI للفترة السريعة من ‎-100‎ أو أقل إلى أعلى منها.',
+    exitRules: 'وصول CCI إلى ‎+100‎ أو وقف الخسارة/جني الربح.',
+    stopLossPct: 2, takeProfitPct: 4, trailingStopPct: 1, fastPeriod: 20, slowPeriod: 20,
   },
 ];
 
@@ -156,6 +195,43 @@ export function strategySignals(
         const priorLow = Math.min(...candles.slice(index - exitLookback, index).map((item) => item.low));
         exits[index] = candle.close < priorLow;
       }
+    });
+  } else if (kind === 'supertrend') {
+    const { direction } = superTrendSeries(candles, fastPeriod, Math.max(1, slowPeriod));
+    candles.forEach((_, index) => {
+      if (index === 0) return;
+      entries[index] = direction[index - 1] === -1 && direction[index] === 1;
+      exits[index] = direction[index - 1] === 1 && direction[index] === -1;
+    });
+  } else if (kind === 'donchian_breakout') {
+    const entryChannel = donchianSeries(candles, fastPeriod);
+    const exitChannel = donchianSeries(candles, slowPeriod);
+    candles.forEach((candle, index) => {
+      if (index === 0) return;
+      const priorUpper = entryChannel.upper[index - 1];
+      const priorLower = exitChannel.lower[index - 1];
+      entries[index] = priorUpper !== null && candle.close > priorUpper;
+      exits[index] = priorLower !== null && candle.close < priorLower;
+    });
+  } else if (kind === 'ichimoku_trend') {
+    const ichimoku = ichimokuSeries(candles);
+    candles.forEach((candle, index) => {
+      if (index === 0) return;
+      const top = ichimoku.cloudTop[index];
+      const bottom = ichimoku.cloudBottom[index];
+      const conversion = ichimoku.conversion[index];
+      const base = ichimoku.base[index];
+      const priorTop = ichimoku.cloudTop[index - 1];
+      entries[index] = top !== null && priorTop !== null && conversion !== null && base !== null &&
+        candles[index - 1].close <= priorTop && candle.close > top && conversion > base;
+      exits[index] = bottom !== null && candle.close < bottom;
+    });
+  } else if (kind === 'cci_reversion') {
+    const cci = cciSeries(candles, fastPeriod);
+    candles.forEach((_, index) => {
+      if (index === 0) return;
+      entries[index] = (cci[index - 1] ?? 0) <= -100 && (cci[index] ?? -101) > -100;
+      exits[index] = (cci[index] ?? 0) >= 100;
     });
   } else {
     const { macd, signal } = macdSeries(closes, fastPeriod, slowPeriod, 9);

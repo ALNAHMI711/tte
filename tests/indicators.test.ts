@@ -94,8 +94,8 @@ describe('technical indicators', () => {
 
 describe('strategy engine', () => {
   it('ships coherent presets for every strategy kind', () => {
-    expect(STRATEGY_PRESETS).toHaveLength(5);
-    expect(new Set(STRATEGY_PRESETS.map((preset) => preset.kind)).size).toBe(5);
+    expect(STRATEGY_PRESETS).toHaveLength(9);
+    expect(new Set(STRATEGY_PRESETS.map((preset) => preset.kind)).size).toBe(9);
     for (const preset of STRATEGY_PRESETS) {
       expect(preset.stopLossPct).toBeGreaterThan(0);
       expect(preset.takeProfitPct).toBeGreaterThan(preset.stopLossPct);

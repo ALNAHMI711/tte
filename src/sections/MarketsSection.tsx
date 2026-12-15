@@ -16,6 +16,18 @@ import {
   summarizeCandles,
   vwapSeries,
 } from '../lib/indicators';
+import {
+  cciSeries,
+  detectAdvancedPattern,
+  donchianSeries,
+  fibonacciLevels,
+  ichimokuSeries,
+  keltnerSeries,
+  obvSeries,
+  pivotPoints,
+  superTrendSeries,
+  williamsRSeries,
+} from '../lib/advancedIndicators';
 
 const TIMEFRAMES = ['5m', '15m', '1h', '4h', '1d'];
 
@@ -154,11 +166,13 @@ export function MarketsSection() {
   const ind = live?.indicators;
   const book = live?.order_book;
   const candleSummary = useMemo(() => summarizeCandles(candles), [candles]);
-  const candlePattern = useMemo(() => detectCandlePattern(candles), [candles]);
+  const candlePattern = useMemo(() => detectAdvancedPattern(candles) ?? detectCandlePattern(candles), [candles]);
   const localIndicators = useMemo(() => {
     const closes = candles.map((candle) => candle.close);
     const stochastic = stochasticSeries(candles);
     const adx = adxSeries(candles, 14);
+    const superTrend = superTrendSeries(candles);
+    const ichimoku = ichimokuSeries(candles);
     return {
       ema9: lastValue(emaSeries(closes, 9)),
       ema21: lastValue(emaSeries(closes, 21)),
@@ -170,6 +184,22 @@ export function MarketsSection() {
       plusDi: lastValue(adx.plusDi),
       minusDi: lastValue(adx.minusDi),
       roc12: lastValue(rocSeries(closes, 12)),
+      superTrend: lastValue(superTrend.value),
+      superTrendDirection: lastValue(superTrend.direction),
+      ichimokuTop: lastValue(ichimoku.cloudTop),
+      ichimokuBottom: lastValue(ichimoku.cloudBottom),
+      donchianUpper: lastValue(donchianSeries(candles).upper),
+      donchianLower: lastValue(donchianSeries(candles).lower),
+      keltnerUpper: lastValue(keltnerSeries(candles).upper),
+      keltnerLower: lastValue(keltnerSeries(candles).lower),
+      cci20: lastValue(cciSeries(candles, 20)),
+      williamsR14: lastValue(williamsRSeries(candles, 14)),
+      obv: lastValue(obvSeries(candles)),
+      pivots: pivotPoints(candles[candles.length - 2]),
+      fibonacci: fibonacciLevels(
+        Math.max(...candles.slice(-50).map((c) => c.high), 0),
+        Math.min(...candles.slice(-50).map((c) => c.low), Infinity),
+      ),
     };
   }, [candles]);
 
@@ -423,8 +453,48 @@ export function MarketsSection() {
                     </p>
                     <p className="text-slate-500 mt-1">تغير الإغلاق مقارنة قبل 12 شمعة</p>
                   </div>
+                  <div className="bg-dark-800 rounded-xl p-3">
+                    <p className="text-slate-500 mb-1">Supertrend 10×3</p>
+                    <p className="font-bold">{formatNumber(localIndicators.superTrend)}</p>
+                    <p className="text-slate-500 mt-1">{localIndicators.superTrendDirection === 1 ? 'نظام صاعد' : localIndicators.superTrendDirection === -1 ? 'نظام هابط' : 'بيانات غير كافية'}</p>
+                  </div>
+                  <div className="bg-dark-800 rounded-xl p-3">
+                    <p className="text-slate-500 mb-1">سحابة إيشيموكو</p>
+                    <p className="font-bold">{formatNumber(localIndicators.ichimokuBottom)} – {formatNumber(localIndicators.ichimokuTop)}</p>
+                    <p className="text-slate-500 mt-1">أدنى/أعلى السحابة الحالية</p>
+                  </div>
+                  <div className="bg-dark-800 rounded-xl p-3">
+                    <p className="text-slate-500 mb-1">قناة دونشيان 20</p>
+                    <p className="font-bold">{formatNumber(localIndicators.donchianLower)} – {formatNumber(localIndicators.donchianUpper)}</p>
+                    <p className="text-slate-500 mt-1">نطاق أعلى/أدنى 20 شمعة</p>
+                  </div>
+                  <div className="bg-dark-800 rounded-xl p-3">
+                    <p className="text-slate-500 mb-1">قناة كيلتنر 20</p>
+                    <p className="font-bold">{formatNumber(localIndicators.keltnerLower)} – {formatNumber(localIndicators.keltnerUpper)}</p>
+                    <p className="text-slate-500 mt-1">EMA ± ضعف ATR</p>
+                  </div>
+                  <div className="bg-dark-800 rounded-xl p-3">
+                    <p className="text-slate-500 mb-1">CCI 20 / Williams %R</p>
+                    <p className="font-bold">{formatNumber(localIndicators.cci20, 1)} / {formatNumber(localIndicators.williamsR14, 1)}</p>
+                    <p className="text-slate-500 mt-1">مؤشرا زخم وصفيان</p>
+                  </div>
+                  <div className="bg-dark-800 rounded-xl p-3">
+                    <p className="text-slate-500 mb-1">OBV / حجم متوازن</p>
+                    <p className="font-bold">{formatNumber(localIndicators.obv, 0)}</p>
+                    <p className="text-slate-500 mt-1">تراكم الحجم باتجاه الإغلاق</p>
+                  </div>
+                  <div className="bg-dark-800 rounded-xl p-3">
+                    <p className="text-slate-500 mb-1">نقاط الارتكاز (الشمعة السابقة)</p>
+                    <p className="font-bold">P {formatNumber(localIndicators.pivots?.pivot ?? null)}</p>
+                    <p className="text-slate-500 mt-1">R1 {formatNumber(localIndicators.pivots?.r1 ?? null)} · S1 {formatNumber(localIndicators.pivots?.s1 ?? null)}</p>
+                  </div>
+                  <div className="bg-dark-800 rounded-xl p-3">
+                    <p className="text-slate-500 mb-1">فيبوناتشي 38.2/50/61.8%</p>
+                    <p className="font-bold">{localIndicators.fibonacci.filter((l) => [0.382, 0.5, 0.618].includes(l.ratio)).map((l) => formatNumber(l.price)).join(' · ') || '—'}</p>
+                    <p className="text-slate-500 mt-1">من نطاق آخر 50 شمعة</p>
+                  </div>
                   <div className="bg-dark-800 rounded-xl p-3 md:col-span-2">
-                    <p className="text-slate-500 mb-1">نمط آخر شمعة</p>
+                    <p className="text-slate-500 mb-1">نمط الشموع</p>
                     <p className="font-bold">{candlePattern ? `${candlePattern.name} — ${candlePattern.bias}` : '—'}</p>
                     {candlePattern && <p className="text-slate-500 mt-1">{candlePattern.explanation}</p>}
                   </div>
