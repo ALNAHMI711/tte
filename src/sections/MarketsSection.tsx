@@ -28,6 +28,7 @@ import {
   saveWatchOrder,
   type LocalPriceAlert,
 } from '../lib/localMarketPrefs';
+import { summarizeScreener } from '../lib/marketScreener';
 import {
   summarizeTimeframe,
   timeframeAlignment,
@@ -442,6 +443,7 @@ export function MarketsSection() {
     }
   };
 
+  const screener = summarizeScreener(markets.map((m) => m.symbol), tickers);
   const depthSummary = liveDepth && selected && liveDepth.symbol === selected.symbol
     ? summarizeDepth(liveDepth, 10)
     : null;
@@ -493,6 +495,81 @@ export function MarketsSection() {
           <button className="btn-primary" onClick={addMarket} disabled={busy || !symbol.trim()}>إضافة</button>
         </div>
       </div>
+
+      {markets.length >= 2 && (
+        <div className="card">
+          <h3 className="font-bold mb-1">ماسح قائمة المراقبة (وصفي)</h3>
+          <p className="text-[11px] text-slate-500 mb-3">
+            ملخص ما حدث في آخر 24 ساعة لرموزك المتابَعة من البث اللحظي
+            الحالي، دون طلبات إضافية. قراءة وصفية فقط، ليست إشارة أو توصية.
+          </p>
+          {screener.covered === 0 ? (
+            <p className="text-sm text-slate-500">بانتظار بيانات البث اللحظي لرموزك…</p>
+          ) : (
+            <>
+              <dl className="grid grid-cols-2 md:grid-cols-4 gap-3 text-sm mb-4">
+                <div className="rounded-xl bg-dark-800 px-3 py-2">
+                  <dt className="text-[11px] text-slate-500">اتساع السوق</dt>
+                  <dd className="font-bold">
+                    <span className="text-emerald-400">{screener.advancing} صاعد</span>
+                    {' · '}
+                    <span className="text-red-400">{screener.declining} هابط</span>
+                    {screener.unchanged > 0 && ` · ${screener.unchanged} ثابت`}
+                  </dd>
+                </div>
+                <div className="rounded-xl bg-dark-800 px-3 py-2">
+                  <dt className="text-[11px] text-slate-500">متوسط / وسيط التغير</dt>
+                  <dd className="font-bold" dir="ltr">
+                    {formatNumber(screener.meanChangePct)}% / {formatNumber(screener.medianChangePct)}%
+                  </dd>
+                </div>
+                <div className="rounded-xl bg-dark-800 px-3 py-2">
+                  <dt className="text-[11px] text-slate-500">قرب قمة / قاع 24 ساعة</dt>
+                  <dd className="font-bold">{screener.nearHigh} / {screener.nearLow}</dd>
+                </div>
+                <div className="rounded-xl bg-dark-800 px-3 py-2">
+                  <dt className="text-[11px] text-slate-500">تغطية البث</dt>
+                  <dd className="font-bold">{screener.covered} من {screener.watched} رمزًا</dd>
+                </div>
+              </dl>
+              <ul className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-2" aria-label="خريطة حرارية لتغير 24 ساعة">
+                {screener.rows.map((row) => {
+                  const intensity = Math.min(0.45, Math.abs(row.changePct24h) / 20);
+                  const market = markets.find((m) => m.symbol === row.symbol);
+                  return (
+                    <li key={row.symbol}>
+                      <button
+                        type="button"
+                        disabled={!market}
+                        onClick={() => market && setSelected(market)}
+                        aria-label={`عرض ${row.symbol}: تغير 24 ساعة ${formatNumber(row.changePct24h)} بالمئة`}
+                        className="w-full rounded-xl border border-dark-600 px-3 py-2 text-right disabled:opacity-60"
+                        style={{
+                          backgroundColor: row.changePct24h >= 0
+                            ? `rgba(16, 185, 129, ${0.08 + intensity})`
+                            : `rgba(239, 68, 68, ${0.08 + intensity})`,
+                        }}
+                      >
+                        <span className="block font-bold text-sm">{row.symbol}</span>
+                        <span className="block text-[11px]" dir="ltr">
+                          {formatNumber(row.price, row.price < 10 ? 4 : 2)}{' '}
+                          <span className={row.changePct24h >= 0 ? 'text-emerald-300' : 'text-red-300'}>
+                            {row.changePct24h >= 0 ? '+' : ''}{formatNumber(row.changePct24h)}%
+                          </span>
+                        </span>
+                        <span className="block text-[10px] text-slate-400">
+                          موضع النطاق {row.rangePositionPct === null ? '—' : `${formatNumber(row.rangePositionPct, 0)}%`}
+                          {' · '}مدى {row.rangePct === null ? '—' : `${formatNumber(row.rangePct)}%`}
+                        </span>
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+            </>
+          )}
+        </div>
+      )}
 
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
         <div className="card lg:col-span-1">

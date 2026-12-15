@@ -12,6 +12,7 @@ import {
   History,
   Lock,
   Github,
+  GraduationCap,
 } from 'lucide-react';
 
 export interface NavItem {
@@ -34,6 +35,7 @@ export const NAV_ITEMS: NavItem[] = [
   { id: 'audit', label: 'السجل والتنبيهات', icon: <History size={18} /> },
   { id: 'security', label: 'إعدادات الأمان', icon: <Lock size={18} />, sensitive: true },
   { id: 'github', label: 'تحديثات GitHub', icon: <Github size={18} /> },
+  { id: 'learn', label: 'مركز التعلم', icon: <GraduationCap size={18} /> },
 ];
 
 
