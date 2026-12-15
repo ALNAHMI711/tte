@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Bot, RefreshCw, TrendingUp, TrendingDown } from 'lucide-react';
+import { Bot, Download, RefreshCw, TrendingUp, TrendingDown } from 'lucide-react';
 import { supabase } from '../lib/supabase';
 import type { PaperAccount, PaperPosition, RiskLimits } from '../lib/types';
 import { fetchMarketData, formatNumber, useSystemState } from '../lib/helpers';
@@ -7,6 +7,14 @@ import { calculatePaperPnl, isValidSymbol, normalizeSymbol } from '../lib/tradin
 import { calculatePositionSize } from '../lib/strategyEngine';
 import { evaluatePaperRisk } from '../lib/riskGates';
 import { analyzePaperPositions } from '../lib/paperAnalytics';
+import {
+  MAX_NOTE_LENGTH,
+  loadJournalNotes,
+  paperPositionsToCsv,
+  paperPositionsToJson,
+  saveJournalNotes,
+  type JournalNotes,
+} from '../lib/paperJournal';
 
 export function PaperSection() {
   const [account, setAccount] = useState<PaperAccount | null>(null);
@@ -27,6 +35,9 @@ export function PaperSection() {
   // Reused for an identical retry so a network timeout cannot open a
   // duplicate position; the RPC returns the original row for the same id.
   const pendingOpenRef = useRef<{ key: string; id: string } | null>(null);
+  // Journal notes are local to this browser only (see paperJournal.ts).
+  const [journalNotes, setJournalNotes] = useState<JournalNotes>(() =>
+    loadJournalNotes(typeof window === 'undefined' ? null : window.localStorage));
 
   const load = () => {
     supabase.from('paper_accounts').select('*').eq('id', 1).maybeSingle().then(({ data }) => data && setAccount(data as PaperAccount));
@@ -232,6 +243,32 @@ export function PaperSection() {
     } finally {
       setBusy(false);
     }
+  };
+
+  const updateJournalNote = (positionId: string, note: string) => {
+    setJournalNotes((prev) => {
+      const next = { ...prev };
+      if (note.trim()) next[positionId] = note.slice(0, MAX_NOTE_LENGTH);
+      else delete next[positionId];
+      saveJournalNotes(window.localStorage, next);
+      return next;
+    });
+  };
+
+  const exportJournal = (format: 'csv' | 'json') => {
+    const content = format === 'csv'
+      ? paperPositionsToCsv(positions, journalNotes)
+      : paperPositionsToJson(positions, journalNotes);
+    const blob = new Blob([content], {
+      type: format === 'csv' ? 'text/csv;charset=utf-8' : 'application/json;charset=utf-8',
+    });
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.download = `tte-paper-journal.${format}`;
+    anchor.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1_000);
+    setMessage(`صُدّرت يوميات Paper بصيغة ${format.toUpperCase()} (${positions.length} صفقة).`);
   };
 
   const openPositions = positions.filter((p) => p.status === 'open');
@@ -450,7 +487,13 @@ export function PaperSection() {
       <div className="card overflow-x-auto">
         <div className="flex items-center justify-between mb-4">
           <h3 className="font-bold">الصفقات</h3>
-          <div className="flex gap-2">
+          <div className="flex flex-wrap gap-2">
+            <button type="button" className="btn-ghost text-xs" onClick={() => exportJournal('csv')} disabled={positions.length === 0}>
+              <Download size={14} aria-hidden="true" /> تصدير CSV
+            </button>
+            <button type="button" className="btn-ghost text-xs" onClick={() => exportJournal('json')} disabled={positions.length === 0}>
+              <Download size={14} aria-hidden="true" /> تصدير JSON
+            </button>
             <button type="button" className="btn-ghost text-xs" onClick={refreshOpenPositions} disabled={refreshing || openPositions.length === 0}>
               <RefreshCw size={14} aria-hidden="true" />
               {refreshing ? 'جارٍ التحديث…' : 'تحديث الأسعار'}
@@ -472,6 +515,7 @@ export function PaperSection() {
                 <th className="text-right pb-2 px-2">العائد %</th>
                 <th className="text-right pb-2 px-2">الربح/الخسارة</th>
                 <th className="text-right pb-2 px-2">الحالة</th>
+                <th className="text-right pb-2 px-2">ملاحظة اليوميات (محلية)</th>
                 <th className="pb-2"></th>
               </tr>
             </thead>
@@ -490,6 +534,16 @@ export function PaperSection() {
                       {p.status === 'open' ? 'مفتوحة' : 'مغلقة'}
                     </span>
                   </td>
+                  <td className="py-2 px-2 min-w-44">
+                    <input
+                      aria-label={`ملاحظة يوميات صفقة ${p.symbol}`}
+                      className="input text-xs"
+                      maxLength={MAX_NOTE_LENGTH}
+                      placeholder="سبب الدخول/الخروج…"
+                      value={journalNotes[p.id] ?? ''}
+                      onChange={(e) => updateJournalNote(p.id, e.target.value)}
+                    />
+                  </td>
                   <td className="py-2 px-2">
                     {p.status === 'open' && (
                       <button className="text-xs text-emerald-400 hover:underline" onClick={() => closePosition(p)} disabled={busy}>إغلاق</button>
@@ -500,6 +554,10 @@ export function PaperSection() {
             </tbody>
           </table>
         )}
+        <p className="text-[11px] text-slate-600 mt-3">
+          ملاحظات اليوميات محفوظة في هذا المتصفح فقط ولا تُزامَن مع Supabase؛ لا تكتب فيها أسرارًا.
+          التصدير يشمل الصفقات المحمّلة وملاحظاتها، مع حماية خلايا CSV من صيغ جداول البيانات.
+        </p>
       </div>
     </div>
   );

@@ -9,6 +9,13 @@
     <link rel="icon" type="image/svg+xml" href="%BASE_URL%icon.svg" />
     <link rel="apple-touch-icon" href="%BASE_URL%icon.svg" />
     <meta name="referrer" content="no-referrer" />
+    <!-- Defense-in-depth for the static shell. connect-src stays scheme-wide
+         because the Supabase project origin is operator-configured; scripts
+         and workers are same-origin only, and objects/frames are denied. -->
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self' https: wss:; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'"
+    />
     <meta name="robots" content="noindex, nofollow" />
     <title>TTE — منصة التداول الذكية</title>
     <link rel="preconnect" href="https://fonts.googleapis.com" />
