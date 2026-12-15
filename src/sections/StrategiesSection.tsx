@@ -9,6 +9,14 @@ import {
   runStrategyBacktest,
   type StrategyKind,
 } from '../lib/strategyEngine';
+import {
+  compareStrategies,
+  sweepParameters,
+  walkForward,
+  type StrategyComparisonRow,
+  type SweepRow,
+  type WalkForwardResult,
+} from '../lib/backtestAnalytics';
 
 const STATUS_LABEL: Record<Strategy['status'], string> = {
   draft: 'مسودة',
@@ -73,6 +81,11 @@ export function StrategiesSection() {
   const [slippagePct, setSlippagePct] = useState('0.02');
   const [message, setMessage] = useState('');
   const [errorMessage, setErrorMessage] = useState('');
+  const [analysisBusy, setAnalysisBusy] = useState(false);
+  const [comparison, setComparison] = useState<StrategyComparisonRow[] | null>(null);
+  const [sweep, setSweep] = useState<SweepRow[] | null>(null);
+  const [walkForwardResult, setWalkForwardResult] = useState<WalkForwardResult | null>(null);
+  const [analysisMeta, setAnalysisMeta] = useState('');
 
   const load = () => {
     supabase.from('strategies').select('*').order('created_at', { ascending: false }).then(({ data }) => {
@@ -211,6 +224,57 @@ export function StrategiesSection() {
       load();
     }
   };
+  const runAnalysis = async () => {
+    const symbol = backtestSymbol.trim().toUpperCase();
+    const fee = Number(feePct);
+    const slippage = Number(slippagePct);
+    if (!/^[A-Z0-9]{5,20}$/.test(symbol)) {
+      setErrorMessage('أدخل رمز اختبار صحيحًا مثل BTCUSDT.');
+      return;
+    }
+    if (![fee, slippage].every((value) => Number.isFinite(value) && value >= 0 && value <= 5)) {
+      setErrorMessage('الرسوم والانزلاق يجب أن يكونا بين صفر و5%.');
+      return;
+    }
+    const preset = STRATEGY_PRESETS.find((item) => item.kind === strategyKind);
+    setAnalysisBusy(true);
+    setMessage('');
+    setErrorMessage('');
+    try {
+      const market = await fetchMarketData(symbol, backtestTimeframe, 500);
+      const candles = (market.klines ?? []).slice(0, -1);
+      if (candles.length < 120) {
+        throw new Error('لا توجد شموع مغلقة كافية للمقارنة والتحقق المتقدم (يلزم 120 على الأقل).');
+      }
+      const base = {
+        feePct: fee,
+        slippagePct: slippage,
+        periodsPerYear: periodsPerYearForTimeframe(backtestTimeframe),
+      };
+      const fastValues = [5, 9, 14, 20];
+      const slowValues = [21, 30, 50, 80];
+      setComparison(compareStrategies(candles, base));
+      setSweep(sweepParameters(candles, strategyKind, fastValues, slowValues, {
+        ...base,
+        stopLossPct: preset?.stopLossPct ?? null,
+        takeProfitPct: preset?.takeProfitPct ?? null,
+        trailingStopPct: preset?.trailingStopPct ?? null,
+      }).slice(0, 8));
+      setWalkForwardResult(walkForward(candles, strategyKind, fastValues, slowValues, {
+        ...base,
+        stopLossPct: preset?.stopLossPct ?? null,
+        takeProfitPct: preset?.takeProfitPct ?? null,
+        trailingStopPct: preset?.trailingStopPct ?? null,
+      }, 4));
+      setAnalysisMeta(`${symbol} · ${backtestTimeframe} · ${candles.length} شمعة مغلقة · رسوم ${fee}% · انزلاق ${slippage}%`);
+      setMessage('اكتملت المقارنة ومسح المعاملات والتحقق Walk-Forward. النتائج تاريخية وتحليلية فقط، ولم تُحفظ أو تُفعّل أي استراتيجية.');
+    } catch (error) {
+      setErrorMessage(error instanceof Error ? error.message : 'تعذر إكمال التحليل المتقدم.');
+    } finally {
+      setAnalysisBusy(false);
+    }
+  };
+
   const advance = async (s: Strategy) => {
     const next = NEXT_STATUS[s.status];
     if (!next) return;
@@ -325,6 +389,104 @@ export function StrategiesSection() {
           </div>
         </div>
         <button className="btn-primary mt-4" onClick={addStrategy} disabled={busy || !name.trim()}>إضافة الاستراتيجية</button>
+      </div>
+
+      <div className="card">
+        <h3 className="font-bold mb-2">تحليل متقدم: مقارنة ومسح معاملات وWalk-Forward</h3>
+        <p className="text-xs text-slate-500 mb-4">
+          يقارن القوالب التسعة على الشموع المغلقة نفسها، ويمسح فترات الاستراتيجية المختارة حاليًا،
+          ثم يتحقق Walk-Forward باختيار المعاملات من البيانات السابقة فقط وقياسها على فترة لاحقة لم تُستخدم في الاختيار.
+          أفضل نتيجة في المسح قد تكون إفراط ملاءمة (Overfitting)؛ ركّز على ثبات Walk-Forward لا على أعلى عائد.
+        </p>
+        <button type="button" className="btn-primary text-xs" onClick={runAnalysis} disabled={analysisBusy}>
+          {analysisBusy ? 'جارٍ التحليل…' : 'تشغيل التحليل المتقدم'}
+        </button>
+        {analysisMeta && <p className="text-[11px] text-slate-500 mt-2">{analysisMeta}</p>}
+        {comparison && (
+          <div className="mt-4 overflow-x-auto">
+            <h4 className="font-bold text-sm mb-2">مقارنة الاستراتيجيات (إعدادات القوالب الافتراضية)</h4>
+            <table className="w-full text-xs text-center">
+              <thead>
+                <tr className="text-slate-500">
+                  <th className="p-1 text-right">الاستراتيجية</th><th className="p-1">صفقات</th>
+                  <th className="p-1">فوز %</th><th className="p-1">عائد %</th>
+                  <th className="p-1">تراجع %</th><th className="p-1">عامل الربح</th>
+                  <th className="p-1">توقع %</th><th className="p-1">Sharpe</th><th className="p-1">Alpha %</th>
+                </tr>
+              </thead>
+              <tbody>
+                {comparison.map((row) => (
+                  <tr key={row.kind} className="border-t border-dark-700">
+                    <td className="p-1 text-right font-bold">{row.name}</td>
+                    <td className="p-1">{row.totalTrades}</td>
+                    <td className="p-1">{row.winRate}</td>
+                    <td className={`p-1 font-bold ${row.totalReturnPct >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>{formatNumber(row.totalReturnPct)}</td>
+                    <td className="p-1">{formatNumber(row.maxDrawdownPct)}</td>
+                    <td className="p-1">{formatNumber(row.profitFactor)}</td>
+                    <td className="p-1">{formatNumber(row.expectancyPct, 3)}</td>
+                    <td className="p-1">{row.sharpeRatio ?? '—'}</td>
+                    <td className="p-1">{formatNumber(row.alphaPct)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+        {sweep && sweep.length > 0 && (
+          <div className="mt-4 overflow-x-auto">
+            <h4 className="font-bold text-sm mb-2">أفضل معاملات {STRATEGY_PRESETS.find((item) => item.kind === strategyKind)?.name} (درجة = العائد − التراجع)</h4>
+            <table className="w-full text-xs text-center">
+              <thead>
+                <tr className="text-slate-500">
+                  <th className="p-1">سريعة</th><th className="p-1">بطيئة/خروج</th><th className="p-1">صفقات</th>
+                  <th className="p-1">فوز %</th><th className="p-1">عائد %</th><th className="p-1">تراجع %</th><th className="p-1">الدرجة</th>
+                </tr>
+              </thead>
+              <tbody>
+                {sweep.map((row) => (
+                  <tr key={`${row.fastPeriod}-${row.slowPeriod}`} className="border-t border-dark-700">
+                    <td className="p-1">{row.fastPeriod}</td><td className="p-1">{row.slowPeriod}</td>
+                    <td className="p-1">{row.totalTrades}</td><td className="p-1">{row.winRate}</td>
+                    <td className={`p-1 font-bold ${row.totalReturnPct >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>{formatNumber(row.totalReturnPct)}</td>
+                    <td className="p-1">{formatNumber(row.maxDrawdownPct)}</td>
+                    <td className="p-1 font-bold">{formatNumber(row.score)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+        {walkForwardResult && (
+          <div className="mt-4 overflow-x-auto">
+            <h4 className="font-bold text-sm mb-2">Walk-Forward (خارج العينة)</h4>
+            <p className="text-xs text-slate-400 mb-2">
+              العائد المركب خارج العينة <b className={walkForwardResult.compoundedReturnPct >= 0 ? 'text-emerald-400' : 'text-red-400'}>{formatNumber(walkForwardResult.compoundedReturnPct)}%</b>
+              {' '}· فترات موجبة {walkForwardResult.positiveFolds}/{walkForwardResult.folds.length}
+              {' '}· أسوأ تراجع فترة {formatNumber(walkForwardResult.worstFoldDrawdownPct)}%
+              {' '}· صفقات اختبار {walkForwardResult.totalTestTrades}
+            </p>
+            <table className="w-full text-xs text-center">
+              <thead>
+                <tr className="text-slate-500">
+                  <th className="p-1">فترة</th><th className="p-1">تدريب/اختبار</th><th className="p-1">معاملات مختارة</th>
+                  <th className="p-1">عائد الاختبار %</th><th className="p-1">صفقات</th><th className="p-1">فوز %</th><th className="p-1">تراجع %</th>
+                </tr>
+              </thead>
+              <tbody>
+                {walkForwardResult.folds.map((fold) => (
+                  <tr key={fold.fold} className="border-t border-dark-700">
+                    <td className="p-1">{fold.fold}</td>
+                    <td className="p-1">{fold.trainCandles}/{fold.testCandles}</td>
+                    <td className="p-1">{fold.chosenFast}/{fold.chosenSlow}</td>
+                    <td className={`p-1 font-bold ${fold.testReturnPct >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>{formatNumber(fold.testReturnPct)}</td>
+                    <td className="p-1">{fold.testTrades}</td><td className="p-1">{fold.testWinRate}</td>
+                    <td className="p-1">{formatNumber(fold.testMaxDrawdownPct)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
       </div>
 
       <div className="space-y-4">

@@ -1,10 +1,19 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
 import { Plus, RefreshCw, TrendingUp, TrendingDown, Bell, BellOff } from 'lucide-react';
 import { supabase } from '../lib/supabase';
 import type { Market, MarketDataResponse, OrderBookLevel, PriceAlert } from '../lib/types';
 import { fetchMarketData, formatDateTime, formatNumber, logAudit } from '../lib/helpers';
 import { isValidSymbol, normalizeSymbol } from '../lib/trading';
 import { CandleChart } from '../components/CandleChart';
+import {
+  BinanceLiveStream,
+  klineStreamName,
+  tickerStreamName,
+  type LiveStreamStatus,
+  type LiveTicker,
+} from '../lib/liveStream';
+
+const ProChart = lazy(() => import('../components/ProChart'));
 import {
   adxSeries,
   atrSeries,
@@ -42,6 +51,12 @@ export function MarketsSection() {
   const [liveError, setLiveError] = useState('');
   const [liveUpdatedAt, setLiveUpdatedAt] = useState<string | null>(null);
   const liveRequestInFlight = useRef(false);
+  // Public Binance WebSocket: live tickers for the watchlist plus the
+  // selected symbol's forming candle. REST polling stays as fallback.
+  const [tickers, setTickers] = useState<Record<string, LiveTicker>>({});
+  const [streamStatus, setStreamStatus] = useState<LiveStreamStatus>('closed');
+  const [chartMode, setChartMode] = useState<'svg' | 'pro'>('svg');
+  const lastKlineAppliedAt = useRef(0);
 
   // Price alerts
   const [alerts, setAlerts] = useState<PriceAlert[]>([]);
@@ -106,6 +121,59 @@ export function MarketsSection() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selected?.id, selected?.timeframe]);
 
+  const watchedSymbols = markets.filter((m) => m.enabled).map((m) => m.symbol).join(',');
+  useEffect(() => {
+    const streams = watchedSymbols
+      ? watchedSymbols.split(',').map((sym) => tickerStreamName(sym)).filter((name): name is string => name !== null)
+      : [];
+    if (selected) {
+      const kline = klineStreamName(selected.symbol, selected.timeframe);
+      if (kline && !streams.includes(kline)) streams.push(kline);
+      if (!streams.some((name) => name.startsWith(`${selected.symbol.toLowerCase()}@miniTicker`))) {
+        const ticker = tickerStreamName(selected.symbol);
+        if (ticker) streams.push(ticker);
+      }
+    }
+    if (streams.length === 0) {
+      setStreamStatus('closed');
+      return;
+    }
+    const stream = new BinanceLiveStream({
+      streams,
+      onStatus: setStreamStatus,
+      onMessage: (message) => {
+        if (document.visibilityState !== 'visible') return;
+        if (message.type === 'ticker') {
+          setTickers((prev) => ({ ...prev, [message.ticker.symbol]: message.ticker }));
+          return;
+        }
+        // Throttle candle merges: indicators recompute from candles, so
+        // applying every 250ms frame would churn the whole panel.
+        const now = Date.now();
+        if (now - lastKlineAppliedAt.current < 2_000 && !message.kline.isClosed) return;
+        lastKlineAppliedAt.current = now;
+        const incoming = message.kline;
+        setLive((prev) => {
+          if (!prev || prev.symbol !== incoming.symbol || prev.timeframe !== incoming.timeframe) return prev;
+          const klines = [...(prev.klines ?? [])];
+          const last = klines[klines.length - 1];
+          const candle = {
+            open: incoming.open, high: incoming.high, low: incoming.low,
+            close: incoming.close, volume: incoming.volume, opened_at: incoming.openedAt,
+          };
+          if (last && last.opened_at === incoming.openedAt) klines[klines.length - 1] = candle;
+          else if (!last || incoming.openedAt > last.opened_at) klines.push(candle);
+          else return prev;
+          return { ...prev, price: incoming.close, klines: klines.slice(-500) };
+        });
+        setLiveUpdatedAt(new Date().toISOString());
+      },
+    });
+    stream.start();
+    return () => stream.stop();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [watchedSymbols, selected?.id, selected?.timeframe]);
+
   const addMarket = async () => {
     const normalized = normalizeSymbol(symbol);
     if (!isValidSymbol(normalized)) return alert('أدخل رمزًا صحيحًا مثل BTCUSDT.');
@@ -159,7 +227,8 @@ export function MarketsSection() {
   const lastCandle = candles[candles.length - 1];
   const firstCandle = candles[0];
   const up = lastCandle && firstCandle && lastCandle.close >= firstCandle.open;
-  const price = live?.price ?? lastCandle?.close ?? null;
+  const streamTicker = selected ? tickers[selected.symbol] : undefined;
+  const price = streamTicker?.price ?? live?.price ?? lastCandle?.close ?? null;
 
   const maxHigh = Math.max(...candles.map((c) => c.high), 1);
   const minLow = Math.min(...candles.map((c) => c.low), Infinity);
@@ -263,6 +332,14 @@ export function MarketsSection() {
                   >
                     <span className="block font-bold text-sm">{m.symbol}</span>
                     <span className="block text-[11px] text-slate-500">{m.timeframe}</span>
+                    {tickers[m.symbol] && (
+                      <span className="block text-[11px]" dir="ltr">
+                        {formatNumber(tickers[m.symbol].price, tickers[m.symbol].price < 10 ? 4 : 2)}{' '}
+                        <span className={tickers[m.symbol].changePct24h >= 0 ? 'text-emerald-400' : 'text-red-400'}>
+                          {tickers[m.symbol].changePct24h >= 0 ? '+' : ''}{formatNumber(tickers[m.symbol].changePct24h)}%
+                        </span>
+                      </span>
+                    )}
                   </button>
                   <div className="flex items-center gap-2">
                     <button
@@ -340,10 +417,44 @@ export function MarketsSection() {
               {!liveError && liveUpdatedAt && (
                 <p className="mb-3 text-[11px] text-slate-500">آخر تحديث ناجح: {formatDateTime(liveUpdatedAt)}</p>
               )}
+              <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                <span
+                  className={`badge ${streamStatus === 'open' ? 'bg-emerald-500/15 text-emerald-400' : 'bg-amber-500/15 text-amber-300'}`}
+                  role="status"
+                >
+                  {streamStatus === 'open'
+                    ? 'بث لحظي متصل (Binance عام، بلا مفاتيح)'
+                    : streamStatus === 'closed'
+                      ? 'البث اللحظي متوقف — التحديث كل 30 ثانية'
+                      : 'جارٍ إعادة اتصال البث اللحظي — التحديث كل 30 ثانية بديلًا'}
+                </span>
+                <div className="flex gap-2" role="group" aria-label="نوع الرسم">
+                  <button
+                    type="button"
+                    className={chartMode === 'svg' ? 'btn-primary text-xs' : 'btn-ghost text-xs'}
+                    onClick={() => setChartMode('svg')}
+                    aria-pressed={chartMode === 'svg'}
+                  >
+                    رسم أساسي + أدوات رسم
+                  </button>
+                  <button
+                    type="button"
+                    className={chartMode === 'pro' ? 'btn-primary text-xs' : 'btn-ghost text-xs'}
+                    onClick={() => setChartMode('pro')}
+                    aria-pressed={chartMode === 'pro'}
+                  >
+                    رسم احترافي
+                  </button>
+                </div>
+              </div>
               {candles.length === 0 ? (
                 <div className="h-48 flex items-center justify-center text-sm text-slate-500">
                   {liveBusy ? 'جارٍ جلب البيانات…' : 'تعذر جلب بيانات السوق الحقيقية. تأكد من اتصال الإنترنت أو أعد المحاولة.'}
                 </div>
+              ) : chartMode === 'pro' ? (
+                <Suspense fallback={<div className="h-48 flex items-center justify-center text-sm text-slate-500">جارٍ تحميل الرسم الاحترافي…</div>}>
+                  <ProChart candles={candles} symbol={selected.symbol} />
+                </Suspense>
               ) : (
                 <CandleChart candles={candles} symbol={selected.symbol} timeframe={selected.timeframe} />
               )}
