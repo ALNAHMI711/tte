@@ -7,11 +7,21 @@ import { isValidSymbol, normalizeSymbol } from '../lib/trading';
 import { CandleChart } from '../components/CandleChart';
 import {
   BinanceLiveStream,
+  depthStreamName,
   klineStreamName,
   tickerStreamName,
+  tradeStreamName,
+  type LiveDepth,
   type LiveStreamStatus,
   type LiveTicker,
+  type LiveTrade,
 } from '../lib/liveStream';
+import { mergeTape, summarizeDepth, summarizeTape } from '../lib/marketMicrostructure';
+import {
+  summarizeTimeframe,
+  timeframeAlignment,
+  type TimeframeSummary,
+} from '../lib/multiTimeframe';
 
 const ProChart = lazy(() => import('../components/ProChart'));
 import {
@@ -57,6 +67,20 @@ export function MarketsSection() {
   const [streamStatus, setStreamStatus] = useState<LiveStreamStatus>('closed');
   const [chartMode, setChartMode] = useState<'svg' | 'pro'>('svg');
   const lastKlineAppliedAt = useRef(0);
+  // Live partial-book depth + aggregate-trade tape for the selected symbol.
+  // Frames are buffered in refs and flushed about once a second so a busy
+  // symbol cannot re-render the whole panel on every 100ms depth frame.
+  const [liveDepth, setLiveDepth] = useState<LiveDepth | null>(null);
+  const [tape, setTape] = useState<LiveTrade[]>([]);
+  const depthBufferRef = useRef<LiveDepth | null>(null);
+  const tapeBufferRef = useRef<LiveTrade[]>([]);
+  const lastMicroFlushAt = useRef(0);
+  const [watchQuery, setWatchQuery] = useState('');
+  const [watchSort, setWatchSort] = useState<'recent' | 'change' | 'price' | 'name'>('recent');
+  const [mtfRows, setMtfRows] = useState<TimeframeSummary[]>([]);
+  const [mtfBusy, setMtfBusy] = useState(false);
+  const [mtfError, setMtfError] = useState('');
+  const [mtfSymbol, setMtfSymbol] = useState('');
 
   // Price alerts
   const [alerts, setAlerts] = useState<PriceAlert[]>([]);
@@ -105,6 +129,13 @@ export function MarketsSection() {
     setLive(null);
     setLiveError('');
     setLiveUpdatedAt(null);
+    setLiveDepth(null);
+    setTape([]);
+    depthBufferRef.current = null;
+    tapeBufferRef.current = [];
+    setMtfRows([]);
+    setMtfError('');
+    setMtfSymbol('');
     if (selected) refreshLive(selected.symbol, selected.timeframe);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selected?.id, selected?.timeframe]);
@@ -133,6 +164,10 @@ export function MarketsSection() {
         const ticker = tickerStreamName(selected.symbol);
         if (ticker) streams.push(ticker);
       }
+      const depth = depthStreamName(selected.symbol);
+      if (depth) streams.push(depth);
+      const trades = tradeStreamName(selected.symbol);
+      if (trades) streams.push(trades);
     }
     if (streams.length === 0) {
       setStreamStatus('closed');
@@ -145,6 +180,21 @@ export function MarketsSection() {
         if (document.visibilityState !== 'visible') return;
         if (message.type === 'ticker') {
           setTickers((prev) => ({ ...prev, [message.ticker.symbol]: message.ticker }));
+          return;
+        }
+        if (message.type === 'depth' || message.type === 'trade') {
+          if (selected && message.type === 'depth' && message.depth.symbol === selected.symbol) {
+            depthBufferRef.current = message.depth;
+          }
+          if (selected && message.type === 'trade' && message.trade.symbol === selected.symbol) {
+            tapeBufferRef.current = mergeTape(tapeBufferRef.current, [message.trade], 40);
+          }
+          const nowMs = Date.now();
+          if (nowMs - lastMicroFlushAt.current >= 1_000) {
+            lastMicroFlushAt.current = nowMs;
+            if (depthBufferRef.current) setLiveDepth(depthBufferRef.current);
+            setTape(tapeBufferRef.current);
+          }
           return;
         }
         // Throttle candle merges: indicators recompute from candles, so
@@ -272,11 +322,45 @@ export function MarketsSection() {
     };
   }, [candles]);
 
+  const loadMultiTimeframe = async () => {
+    if (!selected || mtfBusy) return;
+    setMtfBusy(true);
+    setMtfError('');
+    try {
+      const frames = ['15m', '1h', '4h', '1d'];
+      const rows = await Promise.all(frames.map(async (frame) => {
+        const data = await fetchMarketData(selected.symbol, frame, 120);
+        return summarizeTimeframe(frame, data.klines ?? []);
+      }));
+      setMtfRows(rows);
+      setMtfSymbol(selected.symbol);
+    } catch (error) {
+      setMtfError(error instanceof Error ? error.message : 'تعذر جلب تحليل الأطر الزمنية.');
+    } finally {
+      setMtfBusy(false);
+    }
+  };
+
+  const depthSummary = liveDepth && selected && liveDepth.symbol === selected.symbol
+    ? summarizeDepth(liveDepth, 10)
+    : null;
+  const tapeSummary = summarizeTape(tape);
+  const visibleMarkets = markets
+    .filter((m) => m.symbol.includes(watchQuery.trim().toUpperCase()))
+    .sort((a, b) => {
+      if (watchSort === 'name') return a.symbol.localeCompare(b.symbol);
+      if (watchSort === 'price') return (tickers[b.symbol]?.price ?? -1) - (tickers[a.symbol]?.price ?? -1);
+      if (watchSort === 'change') {
+        return (tickers[b.symbol]?.changePct24h ?? -Infinity) - (tickers[a.symbol]?.changePct24h ?? -Infinity);
+      }
+      return 0;
+    });
+
   const renderBookSide = (levels: OrderBookLevel[], isBid: boolean) => {
     const maxQty = Math.max(...levels.map((l) => l.quantity), 0.000001);
     return (
       <div className="space-y-1">
-        {levels.slice(0, 5).map((l, i) => (
+        {levels.slice(0, 10).map((l, i) => (
           <div key={`${l.price}-${i}`} className="relative rounded px-2 py-0.5 flex justify-between text-[11px] overflow-hidden">
             <div
               className={`absolute inset-y-0 ${isBid ? 'right-0 bg-emerald-500/10' : 'right-0 bg-red-500/10'}`}
@@ -312,11 +396,37 @@ export function MarketsSection() {
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
         <div className="card lg:col-span-1">
           <h3 className="font-bold mb-3">الرموز المتابَعة</h3>
+          {markets.length > 1 && (
+            <div className="flex gap-2 mb-3">
+              <input
+                aria-label="بحث في الرموز المتابعة"
+                className="input text-xs"
+                placeholder="بحث رمز…"
+                dir="ltr"
+                value={watchQuery}
+                onChange={(e) => setWatchQuery(e.target.value.toUpperCase())}
+              />
+              <select
+                aria-label="فرز الرموز المتابعة"
+                className="input !w-auto text-xs"
+                value={watchSort}
+                onChange={(e) => setWatchSort(e.target.value as typeof watchSort)}
+              >
+                <option value="recent">الأحدث</option>
+                <option value="change">تغير 24 ساعة</option>
+                <option value="price">السعر</option>
+                <option value="name">الاسم</option>
+              </select>
+            </div>
+          )}
           {markets.length === 0 ? (
             <p className="text-sm text-slate-500">لا رموز بعد.</p>
           ) : (
             <ul className="space-y-2">
-              {markets.map((m) => (
+              {visibleMarkets.length === 0 && (
+                <li className="text-xs text-slate-500">لا رمز مطابق لبحثك.</li>
+              )}
+              {visibleMarkets.map((m) => (
                 <li
                   key={m.id}
                   className={`flex items-center justify-between rounded-xl px-3 py-2 border transition-colors ${
@@ -644,6 +754,134 @@ export function MarketsSection() {
                   </>
                 ) : (
                   <p className="text-xs text-slate-500">تعذر جلب دفتر الأوامر حاليًا.</p>
+                )}
+              </div>
+
+              <div className="mt-5 pt-4 border-t border-dark-700">
+                <h4 className="label">عمق لحظي وشريط صفقات (Binance عام، قراءة فقط)</h4>
+                {depthSummary && liveDepth ? (
+                  <>
+                    <div className="grid grid-cols-2 md:grid-cols-4 gap-3 text-center text-xs mb-3">
+                      <div className="bg-dark-800 rounded-xl p-3">
+                        <p className="text-slate-500 mb-1">السعر الأوسط / السبريد</p>
+                        <p className="font-bold">{formatNumber(depthSummary.midPrice, depthSummary.midPrice < 10 ? 4 : 2)}</p>
+                        <p className="text-slate-500 mt-1">{formatNumber(depthSummary.spreadPct, 4)}%</p>
+                      </div>
+                      <div className="bg-dark-800 rounded-xl p-3">
+                        <p className="text-slate-500 mb-1">سيولة شراء ظاهرة (10 مستويات)</p>
+                        <p className="font-bold text-emerald-400">{formatNumber(depthSummary.bidNotional, 0)} $</p>
+                      </div>
+                      <div className="bg-dark-800 rounded-xl p-3">
+                        <p className="text-slate-500 mb-1">سيولة بيع ظاهرة (10 مستويات)</p>
+                        <p className="font-bold text-red-400">{formatNumber(depthSummary.askNotional, 0)} $</p>
+                      </div>
+                      <div className="bg-dark-800 rounded-xl p-3">
+                        <p className="text-slate-500 mb-1">اختلال العمق الظاهر</p>
+                        <p className={`font-bold ${depthSummary.imbalance >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>
+                          {depthSummary.imbalance >= 0 ? '+' : ''}{formatNumber(depthSummary.imbalance * 100, 1)}%
+                        </p>
+                        <p className="text-slate-500 mt-1">موجب يعني شراءً ظاهرًا أكبر الآن</p>
+                      </div>
+                    </div>
+                    <div
+                      className="flex h-2 overflow-hidden rounded-full bg-red-500/40 mb-3"
+                      role="img"
+                      aria-label={`نسبة سيولة الشراء الظاهرة ${formatNumber(((depthSummary.imbalance + 1) / 2) * 100, 0)} بالمئة`}
+                    >
+                      <div className="bg-emerald-500/70" style={{ width: `${((depthSummary.imbalance + 1) / 2) * 100}%` }} />
+                    </div>
+                    <div className="grid grid-cols-2 gap-4 text-xs">
+                      <div>
+                        <p className="text-slate-500 mb-1.5">أعمق أوامر شراء لحظية</p>
+                        {renderBookSide(liveDepth.bids.slice(0, 10), true)}
+                      </div>
+                      <div>
+                        <p className="text-slate-500 mb-1.5">أعمق أوامر بيع لحظية</p>
+                        {renderBookSide(liveDepth.asks.slice(0, 10), false)}
+                      </div>
+                    </div>
+                  </>
+                ) : (
+                  <p className="text-xs text-slate-500">
+                    {streamStatus === 'open'
+                      ? 'جارٍ استقبال عمق دفتر الأوامر اللحظي…'
+                      : 'العمق اللحظي غير متاح الآن؛ دفتر الأوامر أعلاه من آخر تحديث REST.'}
+                  </p>
+                )}
+                {tape.length > 0 && (
+                  <div className="mt-4">
+                    <p className="text-xs text-slate-400 mb-2">
+                      آخر {tapeSummary.trades} صفقة مجمعة: شراء مبادر {formatNumber(tapeSummary.buyNotional, 0)} $
+                      {' '}· بيع مبادر {formatNumber(tapeSummary.sellNotional, 0)} $
+                      {tapeSummary.buyShare !== null && ` · حصة الشراء ${formatNumber(tapeSummary.buyShare * 100, 0)}%`}
+                      {tapeSummary.vwap !== null && ` · متوسط مرجح ${formatNumber(tapeSummary.vwap, tapeSummary.vwap < 10 ? 4 : 2)}`}
+                    </p>
+                    <ul className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-[11px]" dir="ltr">
+                      {[...tape].reverse().slice(0, 12).map((trade) => (
+                        <li key={trade.aggregateId} className="flex justify-between rounded-lg bg-dark-800 px-2.5 py-1.5">
+                          <span className={trade.side === 'buy' ? 'font-bold text-emerald-400' : 'font-bold text-red-400'}>
+                            {trade.side === 'buy' ? 'BUY' : 'SELL'} {formatNumber(trade.price, trade.price < 10 ? 4 : 2)}
+                          </span>
+                          <span className="text-slate-400">{formatNumber(trade.quantity, 5)}</span>
+                          <span className="text-slate-500">{new Date(trade.tradeTime).toLocaleTimeString('ar', { numberingSystem: 'latn' })}</span>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+                <p className="text-[11px] text-slate-600 mt-2">
+                  العمق الظاهر لقطة لحظية قد تتغير أو تُلغى أوامرها؛ وصفي فقط وليس إشارة تداول.
+                </p>
+              </div>
+
+              <div className="mt-5 pt-4 border-t border-dark-700">
+                <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+                  <h4 className="label !mb-0">تحليل متعدد الأطر الزمنية (شموع مغلقة)</h4>
+                  <button type="button" className="btn-ghost text-xs" onClick={loadMultiTimeframe} disabled={mtfBusy}>
+                    {mtfBusy ? 'جارٍ الجلب…' : mtfRows.length ? 'تحديث الأطر' : 'جلب 15m / 1h / 4h / 1d'}
+                  </button>
+                </div>
+                {mtfError && (
+                  <p className="mb-2 rounded-xl border border-amber-600/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-300" role="alert">
+                    {mtfError}
+                  </p>
+                )}
+                {mtfRows.length === 0 ? (
+                  <p className="text-xs text-slate-500">
+                    عند الطلب فقط، حتى لا نستهلك طلبات بيانات بلا حاجة. يعرض اتجاه EMA وRSI وADX والدعم/المقاومة لكل إطار.
+                  </p>
+                ) : (
+                  <>
+                    <p className="text-xs text-slate-300 mb-2">
+                      {mtfSymbol}: {timeframeAlignment(mtfRows).label}
+                      {' '}(صاعد {timeframeAlignment(mtfRows).up} · هابط {timeframeAlignment(mtfRows).down} · جانبي {timeframeAlignment(mtfRows).sideways})
+                    </p>
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-xs text-center">
+                        <thead>
+                          <tr className="text-slate-500">
+                            <th className="p-1">الإطار</th><th className="p-1">الاتجاه</th>
+                            <th className="p-1">RSI</th><th className="p-1">ADX</th>
+                            <th className="p-1">ROC 12</th><th className="p-1">دعم</th><th className="p-1">مقاومة</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {mtfRows.map((row) => (
+                            <tr key={row.timeframe} className="border-t border-dark-700">
+                              <td className="p-1 font-bold" dir="ltr">{row.timeframe}</td>
+                              <td className={`p-1 font-bold ${row.trend === 'صاعد' ? 'text-emerald-400' : row.trend === 'هابط' ? 'text-red-400' : 'text-slate-300'}`}>{row.trend}</td>
+                              <td className="p-1">{formatNumber(row.rsi14, 1)}</td>
+                              <td className="p-1">{formatNumber(row.adx14, 1)}</td>
+                              <td className="p-1">{row.roc12 === null ? '—' : `${formatNumber(row.roc12, 2)}%`}</td>
+                              <td className="p-1">{formatNumber(row.support)}</td>
+                              <td className="p-1">{formatNumber(row.resistance)}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                    <p className="text-[11px] text-slate-600 mt-2">توافق الأطر وصف للسياق الحالي، وليس توصية شراء أو بيع.</p>
+                  </>
                 )}
               </div>
 

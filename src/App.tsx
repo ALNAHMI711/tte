@@ -1,9 +1,10 @@
 import { Suspense, lazy, useCallback, useEffect, useState } from 'react';
-import { ShieldCheck, Menu, X, AlertTriangle, LogOut } from 'lucide-react';
+import { ShieldCheck, Menu, X, AlertTriangle, LogOut, Search } from 'lucide-react';
 import { NAV_ITEMS, hashForSection, sectionFromHash } from './lib/nav';
 import { supabase } from './lib/supabase';
 import { MODE_COLORS, MODE_LABELS, useSystemState, useMarketHeartbeat } from './lib/helpers';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import { CommandPalette } from './components/CommandPalette';
 
 // Load each operator section on demand. This keeps the initial authenticated
 // shell small instead of downloading every chart/order/security screen first.
@@ -41,6 +42,7 @@ function SectionRenderer({ id }: { id: string }) {
 export default function App() {
   const [active, setActive] = useState(() => sectionFromHash(window.location.hash));
   const [menuOpen, setMenuOpen] = useState(false);
+  const [paletteOpen, setPaletteOpen] = useState(false);
   const state = useSystemState();
   // Keeps alerts, pending limit orders, and the circuit breaker running in the
   // background even when the markets section is not open.
@@ -66,6 +68,17 @@ export default function App() {
   useEffect(() => {
     document.title = currentItem ? `${currentItem.label} — TTE` : 'TTE — منصة التداول الذكية';
   }, [currentItem]);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
+        event.preventDefault();
+        setPaletteOpen((open) => !open);
+      }
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, []);
 
   useEffect(() => {
     if (!menuOpen) return;
@@ -143,6 +156,17 @@ export default function App() {
             <button
               type="button"
               className="btn-ghost text-xs px-2"
+              onClick={() => setPaletteOpen(true)}
+              aria-label="فتح البحث السريع (Ctrl+K)"
+              title="بحث سريع (Ctrl+K)"
+            >
+              <Search size={15} aria-hidden="true" />
+              <span className="hidden sm:inline">بحث</span>
+              <kbd className="hidden lg:inline text-[10px] text-slate-500" dir="ltr">Ctrl+K</kbd>
+            </button>
+            <button
+              type="button"
+              className="btn-ghost text-xs px-2"
               onClick={() => supabase.auth.signOut()}
               aria-label="تسجيل الخروج"
               title="تسجيل الخروج"
@@ -203,6 +227,11 @@ export default function App() {
           </ErrorBoundary>
         </main>
       </div>
+      <CommandPalette
+        open={paletteOpen}
+        onClose={() => setPaletteOpen(false)}
+        onNavigate={navigate}
+      />
     </div>
   );
 }

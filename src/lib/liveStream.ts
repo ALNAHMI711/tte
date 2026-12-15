@@ -32,9 +32,33 @@ export interface LiveKline {
   isClosed: boolean;
 }
 
+export interface LiveDepthLevel {
+  price: number;
+  quantity: number;
+}
+
+export interface LiveDepth {
+  symbol: string;
+  lastUpdateId: number;
+  bids: LiveDepthLevel[];
+  asks: LiveDepthLevel[];
+}
+
+export interface LiveTrade {
+  symbol: string;
+  price: number;
+  quantity: number;
+  /** Aggressor side inferred from Binance's buyer-is-maker flag. */
+  side: 'buy' | 'sell';
+  tradeTime: number;
+  aggregateId: number;
+}
+
 export type LiveStreamMessage =
   | { type: 'ticker'; ticker: LiveTicker }
-  | { type: 'kline'; kline: LiveKline };
+  | { type: 'kline'; kline: LiveKline }
+  | { type: 'depth'; depth: LiveDepth }
+  | { type: 'trade'; trade: LiveTrade };
 
 const SYMBOL_PATTERN = /^[A-Z0-9]{5,20}$/;
 export const LIVE_TIMEFRAMES = ['1m', '5m', '15m', '1h', '4h', '1d'] as const;
@@ -109,6 +133,54 @@ export function parseKline(raw: unknown): LiveKline | null {
   };
 }
 
+function parseDepthLevels(raw: unknown): LiveDepthLevel[] | null {
+  if (!Array.isArray(raw) || raw.length === 0 || raw.length > 100) return null;
+  const levels: LiveDepthLevel[] = [];
+  for (const entry of raw.slice(0, 20)) {
+    if (!Array.isArray(entry) || entry.length < 2) return null;
+    const price = toFiniteNumber(entry[0]);
+    const quantity = toFiniteNumber(entry[1]);
+    if (price === null || quantity === null || price <= 0 || quantity < 0) return null;
+    if (quantity > 0) levels.push({ price, quantity });
+  }
+  return levels.length > 0 ? levels : null;
+}
+
+/**
+ * Parses a partial-book depth snapshot (`<symbol>@depth20@100ms`). That
+ * payload carries no symbol/event fields, so the symbol must come from the
+ * combined-stream name; crossed or unsorted books are rejected outright.
+ */
+export function parseDepthSnapshot(raw: unknown, symbol: string): LiveDepth | null {
+  if (!raw || typeof raw !== 'object' || !isStreamSymbol(symbol)) return null;
+  const data = raw as Record<string, unknown>;
+  const lastUpdateId = toFiniteNumber(data.lastUpdateId);
+  const bids = parseDepthLevels(data.bids);
+  const asks = parseDepthLevels(data.asks);
+  if (lastUpdateId === null || !bids || !asks) return null;
+  for (let i = 1; i < bids.length; i += 1) if (bids[i].price > bids[i - 1].price) return null;
+  for (let i = 1; i < asks.length; i += 1) if (asks[i].price < asks[i - 1].price) return null;
+  if (bids[0].price >= asks[0].price) return null;
+  return { symbol, lastUpdateId, bids, asks };
+}
+
+export function parseAggTrade(raw: unknown): LiveTrade | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const data = raw as Record<string, unknown>;
+  const symbol = typeof data.s === 'string' ? data.s.toUpperCase() : '';
+  const price = toFiniteNumber(data.p);
+  const quantity = toFiniteNumber(data.q);
+  const tradeTime = toFiniteNumber(data.T);
+  const aggregateId = toFiniteNumber(data.a);
+  if (!isStreamSymbol(symbol) || price === null || price <= 0 ||
+      quantity === null || quantity <= 0 || tradeTime === null ||
+      aggregateId === null || typeof data.m !== 'boolean') {
+    return null;
+  }
+  // m=true means the buyer was the maker, so the aggressor was a seller.
+  return { symbol, price, quantity, side: data.m ? 'sell' : 'buy', tradeTime, aggregateId };
+}
+
 /** Parses a raw combined-stream frame; returns null for anything unexpected. */
 export function parseStreamMessage(raw: unknown): LiveStreamMessage | null {
   let parsed: unknown = raw;
@@ -132,11 +204,23 @@ export function parseStreamMessage(raw: unknown): LiveStreamMessage | null {
     const kline = parseKline(data);
     return kline ? { type: 'kline', kline } : null;
   }
+  if (eventType === 'aggTrade') {
+    const trade = parseAggTrade(data);
+    return trade ? { type: 'trade', trade } : null;
+  }
+  // Partial-book depth snapshots have no event type; the stream name is the
+  // only symbol source, and it must match the strict depth pattern.
+  const streamName = typeof frame.stream === 'string' ? frame.stream : '';
+  const depthMatch = /^([a-z0-9]{5,20})@depth20@100ms$/.exec(streamName);
+  if (depthMatch && eventType === undefined) {
+    const depth = parseDepthSnapshot(data, depthMatch[1].toUpperCase());
+    return depth ? { type: 'depth', depth } : null;
+  }
   return null;
 }
 
 export function buildStreamUrl(streams: string[]): string | null {
-  const valid = streams.filter((stream) => /^[a-z0-9]{5,20}@(miniTicker|kline_(1m|5m|15m|1h|4h|1d))$/.test(stream));
+  const valid = streams.filter((stream) => /^[a-z0-9]{5,20}@(miniTicker|aggTrade|depth20@100ms|kline_(1m|5m|15m|1h|4h|1d))$/.test(stream));
   if (valid.length === 0 || valid.length !== streams.length) return null;
   return `wss://stream.binance.com:9443/stream?streams=${valid.join('/')}`;
 }
@@ -151,6 +235,14 @@ export function klineStreamName(symbol: string, timeframe: string): string | nul
     return null;
   }
   return `${symbol.toLowerCase()}@kline_${timeframe}`;
+}
+
+export function depthStreamName(symbol: string): string | null {
+  return isStreamSymbol(symbol) ? `${symbol.toLowerCase()}@depth20@100ms` : null;
+}
+
+export function tradeStreamName(symbol: string): string | null {
+  return isStreamSymbol(symbol) ? `${symbol.toLowerCase()}@aggTrade` : null;
 }
 
 interface WebSocketLike {
