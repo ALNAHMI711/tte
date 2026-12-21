@@ -199,7 +199,7 @@ export function MarketsSection() {
     setLocalAlertNotice(`تحقق تنبيه محلي: ${text}`);
     if ('Notification' in window && Notification.permission === 'granted') {
       try {
-        new Notification('تنبيه سعر TTE', { body: text });
+        new Notification('تنبيه سعر — صعود', { body: text });
       } catch {
         // In-page notice above remains the fallback.
       }

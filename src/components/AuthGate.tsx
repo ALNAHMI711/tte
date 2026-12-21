@@ -169,7 +169,7 @@ export function AuthGate({ children }: { children: ReactNode }) {
             </div>
             <h1 className="text-xl font-extrabold">تسجيل دخول المشغّل</h1>
             <p className="text-xs text-slate-500 mt-1">
-              لوحة TTE مخصصة لحساب إداري واحد. لا يوجد تسجيل حسابات عام من الواجهة.
+              لوحة صعود مخصصة لحساب إداري واحد. لا يوجد تسجيل حسابات عام من الواجهة.
             </p>
           </div>
 

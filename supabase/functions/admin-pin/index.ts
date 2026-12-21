@@ -1,5 +1,6 @@
 import { createClient } from 'npm:@supabase/supabase-js@2.45.4';
 import { requireAdmin, unauthorizedResponse } from '../_shared/auth.ts';
+import { hashAdminPin, isValidAdminPin, verifyAdminPin } from '../_shared/validation.ts';
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -9,11 +10,6 @@ const corsHeaders = {
 
 const MAX_ATTEMPTS = 5;
 const LOCK_MINUTES = 5;
-
-async function sha256Hex(input: string): Promise<string> {
-  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(input));
-  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
-}
 
 Deno.serve(async (req: Request) => {
   if (req.method === 'OPTIONS') {
@@ -70,10 +66,8 @@ Deno.serve(async (req: Request) => {
       );
     }
 
-    const verifyPin = async (pin: string): Promise<boolean> => {
-      const hash = await sha256Hex(`${pin}:${state.admin_pin_salt}`);
-      return hash === state.admin_pin_hash;
-    };
+    const verifyPin = (pin: string) =>
+      verifyAdminPin(pin, String(state.admin_pin_hash), String(state.admin_pin_salt));
 
     const registerFailure = async () => {
       const attempts = (state.admin_pin_attempts ?? 0) + 1;
@@ -96,7 +90,8 @@ Deno.serve(async (req: Request) => {
     };
 
     if (action === 'verify') {
-      const ok = await verifyPin(String(body.pin ?? ''));
+      const pin = String(body.pin ?? '');
+      const { ok, needsUpgrade } = await verifyPin(pin);
       if (!ok) {
         await registerFailure();
         return new Response(JSON.stringify({ error: 'رمز التحقق غير صحيح.' }), {
@@ -104,7 +99,12 @@ Deno.serve(async (req: Request) => {
           headers: { ...corsHeaders, 'Content-Type': 'application/json' },
         });
       }
-      await supabase.from('system_state').update({ admin_pin_attempts: 0 }).eq('id', 1);
+      // Transparently re-hash legacy SHA-256 PIN hashes with PBKDF2.
+      const patch: Record<string, unknown> = { admin_pin_attempts: 0 };
+      if (needsUpgrade) {
+        patch.admin_pin_hash = await hashAdminPin(pin, String(state.admin_pin_salt));
+      }
+      await supabase.from('system_state').update(patch).eq('id', 1);
       await supabase.from('audit_logs').insert({
         category: 'security',
         action: 'تحقق إداري ناجح عبر الخادم',
@@ -117,7 +117,7 @@ Deno.serve(async (req: Request) => {
 
     if (action === 'setup') {
       const newPin = String(body.new_pin ?? '');
-      if (!/^\d{4,8}$/.test(newPin)) {
+      if (!isValidAdminPin(newPin)) {
         return new Response(
           JSON.stringify({ error: 'الرمز الجديد يجب أن يكون من 4 إلى 8 أرقام.' }),
           { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
@@ -125,7 +125,7 @@ Deno.serve(async (req: Request) => {
       }
       const salt = crypto.getRandomValues(new Uint8Array(16));
       const saltHex = [...salt].map((b) => b.toString(16).padStart(2, '0')).join('');
-      const newHash = await sha256Hex(`${newPin}:${saltHex}`);
+      const newHash = await hashAdminPin(newPin, saltHex);
       await supabase
         .from('system_state')
         .update({
@@ -146,7 +146,7 @@ Deno.serve(async (req: Request) => {
     }
 
     if (action === 'change') {
-      const currentOk = await verifyPin(String(body.current_pin ?? ''));
+      const { ok: currentOk } = await verifyPin(String(body.current_pin ?? ''));
       if (!currentOk) {
         await registerFailure();
         return new Response(JSON.stringify({ error: 'الرمز الحالي غير صحيح.' }), {
@@ -155,7 +155,7 @@ Deno.serve(async (req: Request) => {
         });
       }
       const newPin = String(body.new_pin ?? '');
-      if (!/^\d{4,8}$/.test(newPin)) {
+      if (!isValidAdminPin(newPin)) {
         return new Response(
           JSON.stringify({ error: 'الرمز الجديد يجب أن يكون من 4 إلى 8 أرقام.' }),
           { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
@@ -163,7 +163,7 @@ Deno.serve(async (req: Request) => {
       }
       const salt = crypto.getRandomValues(new Uint8Array(16));
       const saltHex = [...salt].map((b) => b.toString(16).padStart(2, '0')).join('');
-      const newHash = await sha256Hex(`${newPin}:${saltHex}`);
+      const newHash = await hashAdminPin(newPin, saltHex);
       await supabase
         .from('system_state')
         .update({

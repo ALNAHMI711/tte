@@ -1,5 +1,6 @@
 import { createClient } from 'npm:@supabase/supabase-js@2.45.4';
 import { requireAdmin, unauthorizedResponse } from '../_shared/auth.ts';
+import { parsePublicHttpsUrl } from '../_shared/validation.ts';
 
 // Fire-and-forget external webhook notification (same contract as place-order).
 // The URL is stored in security_settings and validated server-side.
@@ -11,24 +12,14 @@ async function notifyWebhook(supabase: ReturnType<typeof createClient<any>>, pay
       .eq('id', 1)
       .maybeSingle();
     if (!settings?.webhook_enabled || !settings.webhook_url) return;
-    let url: URL;
-    try {
-      url = new URL(String(settings.webhook_url));
-    } catch {
-      return;
-    }
-    const host = url.hostname.toLowerCase();
-    const isPrivate =
-      (/^127\.|^10\.|^192\.168\.|^169\.254\.|^172\.(1[6-9]|2\d|3[01])\.|^0\./.test(host) ||
-        host === 'localhost' ||
-        host.endsWith('.local') ||
-        host.endsWith('.internal'));
-    if (url.protocol !== 'https:' || isPrivate) return;
+    const url = parsePublicHttpsUrl(String(settings.webhook_url));
+    if (!url) return;
     await fetch(url.toString(), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ source: 'tte-platform', sent_at: new Date().toISOString(), ...payload }),
       signal: AbortSignal.timeout(8000),
+      redirect: 'error',
     });
   } catch {
     // Notifications must never break the data flow.
@@ -141,6 +132,7 @@ async function fetchPrice(host: string, symbol: string): Promise<number | null> 
   try {
     const res = await fetch(`https://${host}/api/v3/ticker/price?symbol=${encodeURIComponent(symbol)}`, {
       signal: AbortSignal.timeout(8000),
+      redirect: 'error',
     });
     if (!res.ok) return null;
     const json = await res.json();
