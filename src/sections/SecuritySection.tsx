@@ -11,6 +11,9 @@ import { supabase } from '../lib/supabase';
 import type { SecuritySettings } from '../lib/types';
 import { logAudit } from '../lib/helpers';
 import { SensitiveGate, ChangeAdminPin } from '../components/SensitiveGate';
+// Single source of truth for webhook URL rules, shared with the Edge
+// Functions that actually fetch the URL (see _shared/validation.ts).
+import { parsePublicHttpsUrl } from '../../supabase/functions/_shared/validation';
 
 function SecurityContent() {
   const [settings, setSettings] = useState<SecuritySettings | null>(null);
@@ -90,18 +93,8 @@ function SecurityContent() {
     if (ips.some((ip) => !ipv4.test(ip))) {
       return alert('أدخل عناوين IPv4 صحيحة مفصولة بفواصل، أو اترك القائمة فارغة.');
     }
-    if (webhookUrl.trim()) {
-      try {
-        const parsed = new URL(webhookUrl.trim());
-        const host = parsed.hostname.toLowerCase();
-        const privateHost = /^(127\.|10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.|0\.)/.test(host) ||
-          host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal');
-        if (parsed.protocol !== 'https:' || privateHost) {
-          return alert('عنوان Webhook يجب أن يكون HTTPS عامًا وليس عنوانًا محليًا أو خاصًا.');
-        }
-      } catch {
-        return alert('عنوان Webhook غير صالح.');
-      }
+    if (webhookUrl.trim() && !parsePublicHttpsUrl(webhookUrl)) {
+      return alert('عنوان Webhook يجب أن يكون HTTPS عامًا على المنفذ الافتراضي، وليس عنوانًا محليًا أو خاصًا أو محتويًا على بيانات دخول.');
     }
     setBusy(true);
     const { error } = await supabase

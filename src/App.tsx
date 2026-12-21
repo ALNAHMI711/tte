@@ -68,7 +68,7 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    document.title = currentItem ? `${currentItem.label} — TTE` : 'TTE — منصة التداول الذكية';
+    document.title = currentItem ? `${currentItem.label} — صعود` : 'صعود — منصة التداول العربية';
   }, [currentItem]);
 
   useEffect(() => {
@@ -138,10 +138,10 @@ export default function App() {
               {menuOpen ? <X size={22} aria-hidden="true" /> : <Menu size={22} aria-hidden="true" />}
             </button>
             <div className="flex items-center gap-2">
-              <div className="w-9 h-9 rounded-xl bg-emerald-500 flex items-center justify-center font-extrabold text-dark-950" aria-hidden="true">T</div>
+              <img src={`${import.meta.env.BASE_URL}icon.svg`} alt="" width={36} height={36} className="w-9 h-9 rounded-xl" />
               <div>
-                <h1 className="font-extrabold text-lg leading-tight">TTE</h1>
-                <p className="text-[10px] text-slate-500 leading-tight">منصة التداول الذكية الآمنة</p>
+                <h1 className="font-extrabold text-lg leading-tight">صعود</h1>
+                <p className="text-[10px] text-slate-500 leading-tight">منصة التداول العربية</p>
               </div>
             </div>
           </div>

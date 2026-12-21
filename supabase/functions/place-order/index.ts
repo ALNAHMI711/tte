@@ -1,5 +1,6 @@
 import { createClient } from 'npm:@supabase/supabase-js@2.45.4';
 import { requireAdmin, unauthorizedResponse } from '../_shared/auth.ts';
+import { parsePublicHttpsUrl } from '../_shared/validation.ts';
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -136,20 +137,8 @@ async function notifyWebhook(supabase: ReturnType<typeof createClient<any>>, pay
       .eq('id', 1)
       .maybeSingle();
     if (!settings?.webhook_enabled || !settings.webhook_url) return;
-    let url: URL;
-    try {
-      url = new URL(String(settings.webhook_url));
-    } catch {
-      return;
-    }
-    const host = url.hostname.toLowerCase();
-    const isPrivate =
-      !['ip6-localhost', 'ip6-loopback'].includes(host) &&
-      (/^127\.|^10\.|^192\.168\.|^169\.254\.|^172\.(1[6-9]|2\d|3[01])\.|^0\./.test(host) ||
-        host === 'localhost' ||
-        host.endsWith('.local') ||
-        host.endsWith('.internal'));
-    if (url.protocol !== 'https:' || isPrivate) {
+    const url = parsePublicHttpsUrl(String(settings.webhook_url));
+    if (!url) {
       await supabase.from('audit_logs').insert({
         category: 'security',
         action: 'رفض إرسال إشعار Webhook: العنوان ليس HTTPS عامًا صالحًا.',
@@ -162,6 +151,7 @@ async function notifyWebhook(supabase: ReturnType<typeof createClient<any>>, pay
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ source: 'tte-platform', sent_at: new Date().toISOString(), ...payload }),
       signal: AbortSignal.timeout(8000),
+      redirect: 'error',
     });
     if (!res.ok) {
       await supabase.from('audit_logs').insert({
