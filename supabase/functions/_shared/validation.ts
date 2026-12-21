@@ -132,6 +132,9 @@ export function isValidAdminPin(pin: string): boolean {
  * The salt itself stays in its existing column in both formats.
  */
 export const ADMIN_PIN_PBKDF2_ITERATIONS = 600_000;
+/** Upper bound accepted from a stored hash, so a corrupt/hostile row
+ *  cannot make verification burn unbounded CPU. */
+export const ADMIN_PIN_PBKDF2_MAX_ITERATIONS = 2_000_000;
 const PBKDF2_PREFIX = 'pbkdf2-sha256$';
 
 function bytesToHex(bytes: Uint8Array): string {
@@ -178,6 +181,13 @@ export async function hashAdminPin(
   saltHex: string,
   iterations: number = ADMIN_PIN_PBKDF2_ITERATIONS,
 ): Promise<string> {
+  if (
+    !Number.isInteger(iterations) ||
+    iterations < 1 ||
+    iterations > ADMIN_PIN_PBKDF2_MAX_ITERATIONS
+  ) {
+    throw new Error('invalid iterations');
+  }
   return `${PBKDF2_PREFIX}${iterations}$${await pbkdf2Hex(pin, saltHex, iterations)}`;
 }
 
@@ -186,16 +196,27 @@ export async function verifyAdminPin(
   storedHash: string,
   saltHex: string,
 ): Promise<{ ok: boolean; needsUpgrade: boolean }> {
+  // Fail closed on a corrupt stored row instead of throwing (which would
+  // surface as a 500 and skip the failed-attempt lockout accounting).
+  if (!hexToBytes(saltHex)) return { ok: false, needsUpgrade: false };
   if (storedHash.startsWith(PBKDF2_PREFIX)) {
-    const [, iterationsRaw, expected] = storedHash.split('$');
+    const parts = storedHash.split('$');
+    if (parts.length !== 3) return { ok: false, needsUpgrade: false };
+    const [, iterationsRaw, expected] = parts;
     const iterations = Number(iterationsRaw);
-    if (!Number.isInteger(iterations) || iterations < 1 || !expected) {
+    if (
+      !Number.isInteger(iterations) ||
+      iterations < 1 ||
+      iterations > ADMIN_PIN_PBKDF2_MAX_ITERATIONS ||
+      !/^[0-9a-f]{64}$/i.test(expected)
+    ) {
       return { ok: false, needsUpgrade: false };
     }
     const actual = await pbkdf2Hex(pin, saltHex, iterations);
     const ok = timingSafeEqual(actual, expected.toLowerCase());
     return { ok, needsUpgrade: ok && iterations < ADMIN_PIN_PBKDF2_ITERATIONS };
   }
+  if (!/^[0-9a-f]{64}$/i.test(storedHash)) return { ok: false, needsUpgrade: false };
   const actual = await legacySha256Hex(pin, saltHex);
   const ok = timingSafeEqual(actual, storedHash.toLowerCase());
   return { ok, needsUpgrade: ok };
