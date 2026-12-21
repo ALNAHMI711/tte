@@ -1,6 +1,7 @@
 import { createClient } from 'npm:@supabase/supabase-js@2.45.4';
 import { requireAdmin, unauthorizedResponse } from '../_shared/auth.ts';
-import { parsePublicHttpsUrl } from '../_shared/validation.ts';
+import { hashAdminPin, parsePublicHttpsUrl, verifyAdminPin } from '../_shared/validation.ts';
+import { convertQuoteToBaseQty, floorToTick } from '../_shared/orderMath.ts';
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -9,11 +10,6 @@ const corsHeaders = {
 };
 
 const ALLOWED_HOSTS = new Set(['api.binance.com', 'testnet.binance.vision']);
-
-async function sha256Hex(input: string): Promise<string> {
-  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(input));
-  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
-}
 
 async function hmacSha256Hex(secret: string, message: string): Promise<string> {
   const key = await crypto.subtle.importKey(
@@ -326,8 +322,14 @@ Deno.serve(async (req: Request) => {
       });
     }
 
-    const pinHash = await sha256Hex(`${adminPin}:${state.admin_pin_salt}`);
-    if (pinHash !== state.admin_pin_hash) {
+    // Same verifier as admin-pin: PBKDF2 hashes (current) and legacy
+    // SHA-256 hashes both verify; a legacy hash is upgraded on success.
+    const pinCheck = await verifyAdminPin(
+      adminPin,
+      String(state.admin_pin_hash),
+      String(state.admin_pin_salt),
+    );
+    if (!pinCheck.ok) {
       const attempts = (state.admin_pin_attempts ?? 0) + 1;
       await supabase
         .from('system_state')
@@ -346,6 +348,14 @@ Deno.serve(async (req: Request) => {
         headers: { ...corsHeaders, 'Content-Type': 'application/json' },
       });
     }
+
+    // PIN correct: clear the failure counter and transparently upgrade a
+    // legacy hash, mirroring admin-pin.
+    const pinPatch: Record<string, unknown> = { admin_pin_attempts: 0 };
+    if (pinCheck.needsUpgrade) {
+      pinPatch.admin_pin_hash = await hashAdminPin(adminPin, String(state.admin_pin_salt));
+    }
+    await supabase.from('system_state').update(pinPatch).eq('id', 1);
 
     // 2. Hard gate: live mode + live trading enabled + no kill switch / emergency.
     if (state.kill_switch || state.mode === 'emergency') {
@@ -528,15 +538,7 @@ Deno.serve(async (req: Request) => {
     const notionalFilter = symbolFilters?.find(
       (f) => f.filterType === 'NOTIONAL' || f.filterType === 'MIN_NOTIONAL',
     );
-    const stepSize = Number(lotFilter?.stepSize);
-    const minQty = Number(lotFilter?.minQty);
-    const maxQty = Number(lotFilter?.maxQty);
-    const tickSize = Number(tickFilter?.tickSize);
-    const minNotional = Number(notionalFilter?.minNotional);
-    if (
-      !exchangeInfo.ok || !lotFilter || !tickFilter ||
-      ![stepSize, minQty, tickSize].every((v) => Number.isFinite(v) && v > 0)
-    ) {
+    if (!exchangeInfo.ok || !lotFilter || !tickFilter) {
       await supabase.from('orders').insert({ platform_id: platformId, symbol, side, order_type: orderType, quantity, status: 'rejected', mode: 'live' });
       return new Response(
         JSON.stringify({ error: `تعذر التحقق من فلاتر ${symbol} لدى المنصة؛ رُفض الأمر احتياطيًا.` }),
@@ -548,30 +550,34 @@ Deno.serve(async (req: Request) => {
     let referencePrice = marketPrice;
     if (orderType === 'limit' && Number.isFinite(limitPrice)) referencePrice = limitPrice;
     if (orderType === 'stop' && Number.isFinite(stopPrice)) referencePrice = stopPrice;
-    let baseQty = quantity / referencePrice;
-    baseQty = Math.floor(baseQty / stepSize) * stepSize;
-    // Trim floating point noise to the step's decimals.
-    const decimals = (String(lotFilter.stepSize).split('.')[1] ?? '').length;
-    baseQty = Number(baseQty.toFixed(decimals));
-    const finalNotional = baseQty * referencePrice;
-    if (
-      baseQty <= 0 || baseQty < minQty ||
-      (Number.isFinite(maxQty) && maxQty > 0 && baseQty > maxQty) ||
-      (Number.isFinite(minNotional) && minNotional > 0 && finalNotional < minNotional)
-    ) {
+    // Pure, unit-tested filter math (fail closed on any invalid filter).
+    const converted = convertQuoteToBaseQty({
+      quoteValue: quantity,
+      referencePrice,
+      stepSize: String(lotFilter.stepSize ?? ''),
+      minQty: String(lotFilter.minQty ?? ''),
+      maxQty: lotFilter.maxQty === undefined ? undefined : String(lotFilter.maxQty),
+      tickSize: String(tickFilter.tickSize ?? ''),
+      minNotional:
+        notionalFilter?.minNotional === undefined
+          ? undefined
+          : String(notionalFilter.minNotional),
+    });
+    if (!converted) {
       await supabase.from('orders').insert({ platform_id: platformId, symbol, side, order_type: orderType, quantity, status: 'rejected', mode: 'live' });
       return new Response(
         JSON.stringify({
-          error: `الحجم لا يجتاز فلاتر ${symbol} (أدنى كمية ${minQty}` +
-            `${Number.isFinite(minNotional) && minNotional > 0 ? `، أدنى قيمة ${minNotional}$` : ''}). أدخل قيمة أكبر.`,
+          error: `الحجم لا يجتاز فلاتر ${symbol} (أدنى كمية ${String(lotFilter.minQty ?? '؟')}` +
+            `${notionalFilter?.minNotional ? `، أدنى قيمة ${String(notionalFilter.minNotional)}$` : ''}). أدخل قيمة أكبر.`,
         }),
         { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
       );
     }
+    const baseQty = converted.baseQty;
 
-    // Round the trigger/limit prices to the symbol's price tick (PRICE_FILTER).
-    const tickDecimals = (String(tickFilter.tickSize).split('.')[1] ?? '').length;
-    const roundToTick = (p: number) => Number((Math.floor(p / tickSize) * tickSize).toFixed(tickDecimals));
+    // Floor the trigger/limit prices to the symbol's price tick
+    // (PRICE_FILTER); convertQuoteToBaseQty already validated the tick.
+    const roundToTick = (p: number) => floorToTick(p, String(tickFilter.tickSize)) ?? p;
 
     const binanceType =
       orderType === 'market'
